@@ -1,0 +1,949 @@
+"""Proxy HTTP CONNECT pour clients HTTPS. Python 3.11+, sans pip."""
+
+import asyncio
+import csv
+import gzip
+import hmac
+import io
+import ipaddress
+import json
+import math
+import os
+import re
+import shutil
+import ssl
+import struct
+import sys
+import time
+import urllib.request
+from bisect import bisect_right
+from collections import Counter, OrderedDict
+from dataclasses import dataclass
+from datetime import date, timedelta
+from http import HTTPStatus
+from urllib.parse import urlsplit
+
+LISTEN_HOST = os.getenv("GATEWAY_HOST", "0.0.0.0")
+LISTEN_PORT = int(os.getenv("GATEWAY_PORT", "8888"))
+ADMIN_PREFIX = b"/_gateway/"
+ADMIN_TOKEN = os.getenv("GATEWAY_ADMIN_TOKEN", "").encode("utf-8")
+MAX_ADMIN_BODY = 4096
+MAX_BANS = 1024
+MAX_BAN_SECONDS = 7 * 86400
+ADMIN_METHODS = {
+    b"proxies": b"GET", b"status": b"GET", b"bans": b"GET",
+    b"rotate": b"POST", b"use": b"POST", b"ban": b"POST", b"unban": b"POST",
+    b"refresh": b"POST",
+}
+STICKY_TTL = 600
+CHECK_INTERVAL = 120
+STATUS_INTERVAL = 10
+CONNECT_TIMEOUT = 4
+MAX_CLIENTS = int(os.getenv("GATEWAY_MAX_CLIENTS", "256"))
+TUNNEL_IDLE_TIMEOUT = float(os.getenv("GATEWAY_IDLE_TIMEOUT", "300"))
+MAX_POOL_RELAYS = 512
+CONNECT_BUDGET = float(os.getenv("GATEWAY_CONNECT_BUDGET", "3.0"))
+STICKY_HEAD_START = 0.75
+BACKUP_DELAY = 0.25
+RETRY_DELAY = 30
+MAX_RECENT_FAILURES = 1024
+PROBE_TIMEOUT = 8
+CLIENT_TIMEOUT = 5
+MAX_ATTEMPTS = 4
+MAX_PER_SOURCE = 512
+PROBE_CONCURRENCY = 48
+SOURCE_LIMIT = 8 * 1024 * 1024
+TRACE_HOST = "www.cloudflare.com"
+SOURCES = (
+    ("ProxyScrape", "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/countries/fr/data.txt"),
+    ("Proxifly", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/FR/data.txt"),
+    ("MrMarble", "https://raw.githubusercontent.com/MrMarble/proxy-list/main/all.csv"),
+    ("monosans", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"),
+    # Données Proxmint, CC BY 4.0, https://proxmint.com/free-proxies
+    ("Proxmint", "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.json"),
+)
+BROAD_SOURCES = tuple(
+    (f"TheSpeedX {protocol}",
+     f"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/{protocol}.txt",
+     protocol)
+    for protocol in ("http", "socks4", "socks5")
+)
+GEOIP_CSV = os.getenv("GATEWAY_GEOIP_CSV")
+PROTOCOLS = {"http", "https", "socks4", "socks5"}
+AUTHORITY = re.compile(rb"(\[[0-9A-Fa-f:.]+\]|[0-9A-Za-z._-]{1,253}):([0-9]{1,5})")
+
+# TLS jusqu'au relais public, qui n'a généralement pas de certificat pour son IP.
+# La vérification TLS du site cible reste indépendante et obligatoire pour les sondes.
+RELAY_TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+RELAY_TLS.check_hostname = False
+RELAY_TLS.verify_mode = ssl.CERT_NONE
+
+
+@dataclass(frozen=True)
+class Relay:
+    protocol: str
+    host: str
+    port: int
+
+    def __str__(self):
+        return f"{self.protocol}://{authority(self.host, self.port)}"
+
+
+@dataclass(frozen=True)
+class Tunnel:
+    relay: Relay
+    ip: str
+    reader: asyncio.StreamReader
+    writer: asyncio.StreamWriter
+    duration: float
+
+
+class Console:
+    def __init__(self):
+        self.tty = sys.stdout.isatty()
+        self.status_visible = False
+
+    def log(self, message):
+        prefix = "\r\x1b[2K" if self.status_visible else ""
+        print(f"{prefix}{time.strftime('%H:%M:%S')} {message}", flush=True)
+        self.status_visible = False
+
+    def status(self, message):
+        if self.tty:
+            width = max(1, shutil.get_terminal_size().columns - 1)
+            line = f"{time.strftime('%H:%M:%S')} {message}"[:width]
+            print(f"\r\x1b[2K{line}", end="", flush=True)
+            self.status_visible = True
+        else:
+            self.log(message)
+
+    def finish(self):
+        if self.status_visible:
+            print(flush=True)
+            self.status_visible = False
+
+
+def open_url(url):
+    # Évite de renvoyer les téléchargements vers la passerelle via HTTP_PROXY.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(url, headers={"User-Agent": "gateway.py"})
+    return opener.open(request, timeout=8)
+
+
+class FrenchRanges:
+    def __init__(self, rows):
+        ranges = {4: [], 6: []}
+        for row in rows:
+            if len(row) != 3 or row[2] != "FR":
+                continue
+            start = ipaddress.ip_address(row[0])
+            end = ipaddress.ip_address(row[1])
+            if start.version != end.version or int(start) > int(end):
+                raise ValueError("Plage d'adresses invalide")
+            ranges[start.version].append((int(start), int(end)))
+        self.ranges = {}
+        for version, entries in ranges.items():
+            entries.sort()
+            merged = []
+            for start, end in entries:
+                if merged and start <= merged[-1][1] + 1:
+                    old_start, old_end = merged[-1]
+                    merged[-1] = (old_start, max(old_end, end))
+                else:
+                    merged.append((start, end))
+            self.ranges[version] = ([start for start, _ in merged], [end for _, end in merged])
+        self.count = sum(len(starts) for starts, _ in self.ranges.values())
+        if not self.count:
+            raise ValueError("Aucune plage française dans la base")
+
+    def __contains__(self, address):
+        starts, ends = self.ranges[address.version]
+        value = int(address)
+        index = bisect_right(starts, value) - 1
+        return index >= 0 and value <= ends[index]
+
+
+def load_geoip():
+    if GEOIP_CSV:
+        opener = gzip.open if GEOIP_CSV.endswith(".gz") else open
+        with opener(GEOIP_CSV, "rt", encoding="utf-8-sig", newline="") as stream:
+            return FrenchRanges(csv.reader(stream)), None
+
+    # IP Geolocation by DB-IP, https://db-ip.com, CC BY 4.0.
+    month = date.today().replace(day=1)
+    last_month = month - timedelta(days=1)
+    for release in (month.strftime("%Y-%m"), last_month.strftime("%Y-%m")):
+        url = f"https://download.db-ip.com/free/dbip-country-lite-{release}.csv.gz"
+        try:
+            with open_url(url) as response, gzip.GzipFile(fileobj=response) as compressed:
+                with io.TextIOWrapper(compressed, encoding="utf-8", newline="") as stream:
+                    return FrenchRanges(csv.reader(stream)), release
+        except (OSError, EOFError, ValueError, csv.Error) as error:
+            last_error = error
+    raise last_error
+
+
+def public_ip(value):
+    address = ipaddress.ip_address(value)
+    if not address.is_global or address.is_multicast or getattr(address, "scope_id", None):
+        raise ValueError("Adresse IP non publique")
+    return str(address)
+
+
+def source_entries(name, payload):
+    if name in {"ProxyScrape", "Proxifly"}:
+        for line in payload.splitlines():
+            try:
+                endpoint = urlsplit(line.strip())
+                if endpoint.username is not None or endpoint.path or endpoint.query or endpoint.fragment:
+                    continue
+                yield endpoint.scheme, endpoint.hostname, endpoint.port
+            except ValueError:
+                continue
+    elif name == "MrMarble":
+        rows = csv.DictReader(payload.splitlines())
+        if not {"scheme", "ip", "port", "country"}.issubset(rows.fieldnames or ()):
+            raise ValueError("En-tête CSV inattendu")
+        for row in rows:
+            if row["country"] == "FR":
+                yield row["scheme"], row["ip"], row["port"]
+    else:
+        rows = json.loads(payload)
+        if not isinstance(rows, list):
+            raise ValueError("Liste JSON attendue")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if name == "monosans":
+                geo = row.get("geolocation")
+                country = geo.get("country") if isinstance(geo, dict) else None
+                if (isinstance(country, dict) and country.get("iso_code") == "FR"
+                        and not row.get("username") and not row.get("password")):
+                    yield row.get("protocol"), row.get("host"), row.get("port")
+            elif str(row.get("country")).upper() == "FR":
+                yield row.get("protocol"), row.get("ip"), row.get("port")
+
+
+def fetch_source(name, url):
+    with open_url(url) as response:
+        payload = response.read(SOURCE_LIMIT + 1)
+    if len(payload) > SOURCE_LIMIT:
+        raise ValueError("Liste trop volumineuse")
+    candidates = {}
+    for protocol, host, port in source_entries(name, payload.decode("utf-8-sig")):
+        if not isinstance(protocol, str) or protocol not in PROTOCOLS:
+            continue
+        if type(port) not in (int, str):
+            continue
+        try:
+            number = int(port)
+            if not 1 <= number <= 65535:
+                continue
+            relay = Relay(protocol, public_ip(host), number)
+        except ValueError:
+            continue
+        candidates[relay] = None
+        if len(candidates) >= MAX_PER_SOURCE:
+            break
+    return list(candidates)
+
+
+def fetch_broad_source(url, protocol, ranges):
+    candidates = {}
+    size = 0
+    with open_url(url) as response:
+        for line in iter(lambda: response.readline(1024), b""):
+            size += len(line)
+            if size > SOURCE_LIMIT:
+                break
+            target = AUTHORITY.fullmatch(line.strip())
+            if target is None:
+                continue
+            port = int(target[2])
+            if not 1 <= port <= 65535:
+                continue
+            try:
+                host = public_ip(target[1].decode("ascii").strip("[]"))
+            except ValueError:
+                continue
+            if ipaddress.ip_address(host) in ranges:
+                candidates[Relay(protocol, host, port)] = None
+                if len(candidates) >= MAX_PER_SOURCE:
+                    break
+    return list(candidates)
+
+
+def authority(host, port):
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def parse_admin_relay(value):
+    if not isinstance(value, str) or not value.isascii() or any(char.isspace() for char in value):
+        raise ValueError("relay doit être une URL de relais, par exemple socks5://51.15.1.1:1080")
+    endpoint = urlsplit(value)
+    if (endpoint.scheme not in PROTOCOLS or endpoint.username is not None
+            or endpoint.path or endpoint.query or endpoint.fragment or not endpoint.port):
+        raise ValueError("URL de relais invalide")
+    return Relay(endpoint.scheme, public_ip(endpoint.hostname), endpoint.port)
+
+
+def http_status(headers):
+    version, status, *_ = headers.split(b"\r\n", 1)[0].split()
+    if version not in (b"HTTP/1.0", b"HTTP/1.1") or len(status) != 3 or not status.isdigit():
+        raise ValueError("Réponse HTTP invalide")
+    return int(status)
+
+
+async def open_tunnel_via_proxy(relay, host, port):
+    writer = None
+    connected = False
+    try:
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            if relay.protocol == "https":
+                reader, writer = await asyncio.open_connection(
+                    relay.host, relay.port, ssl=RELAY_TLS, ssl_shutdown_timeout=2
+                )
+            else:
+                reader, writer = await asyncio.open_connection(relay.host, relay.port)
+            if relay.protocol in {"http", "https"}:
+                target = authority(host, port)
+                writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
+                await writer.drain()
+                headers = await reader.readuntil(b"\r\n\r\n")
+                if not 200 <= http_status(headers) < 300:
+                    raise OSError("HTTP CONNECT refusé")
+            elif relay.protocol == "socks5":
+                writer.write(b"\x05\x01\x00")
+                await writer.drain()
+                if await reader.readexactly(2) != b"\x05\x00":
+                    raise OSError("SOCKS5 sans authentification indisponible")
+                try:
+                    address = ipaddress.ip_address(host)
+                except ValueError:
+                    name = host.encode("ascii")
+                    destination = b"\x03" + bytes([len(name)]) + name
+                else:
+                    destination = (b"\x01" if address.version == 4 else b"\x04") + address.packed
+                writer.write(b"\x05\x01\x00" + destination + struct.pack("!H", port))
+                await writer.drain()
+                reply = await reader.readexactly(4)
+                if reply[:3] != b"\x05\x00\x00":
+                    raise OSError("SOCKS5 CONNECT refusé")
+                length = {1: 4, 4: 16}.get(reply[3])
+                if reply[3] == 3:
+                    length = (await reader.readexactly(1))[0]
+                if length is None:
+                    raise OSError("Adresse SOCKS5 invalide")
+                await reader.readexactly(length + 2)
+            else:
+                try:
+                    address = ipaddress.IPv4Address(host).packed
+                    suffix = b""
+                except ipaddress.AddressValueError:
+                    if ":" in host:
+                        raise OSError("SOCKS4 ne prend pas en charge les destinations IPv6")
+                    address = b"\x00\x00\x00\x01"
+                    suffix = host.encode("ascii") + b"\x00"
+                writer.write(b"\x04\x01" + struct.pack("!H", port) + address + b"\x00" + suffix)
+                await writer.drain()
+                if (await reader.readexactly(8))[:2] != b"\x00\x5a":
+                    raise OSError("SOCKS4/4a CONNECT refusé")
+        connected = True
+        return reader, writer
+    finally:
+        if writer is not None and not connected:
+            writer.close()
+
+
+async def probe_relay(relay, tls_context):
+    writer = None
+    started = time.monotonic()
+    try:
+        async with asyncio.timeout(PROBE_TIMEOUT):
+            reader, writer = await open_tunnel_via_proxy(relay, TRACE_HOST, 443)
+            connect_duration = time.monotonic() - started
+            await writer.start_tls(tls_context, server_hostname=TRACE_HOST)
+            writer.write(
+                f"GET /cdn-cgi/trace HTTP/1.0\r\nHost: {TRACE_HOST}\r\nConnection: close\r\n\r\n"
+                .encode("ascii")
+            )
+            await writer.drain()
+            headers = await reader.readuntil(b"\r\n\r\n")
+            status = http_status(headers)
+            if status != 200:
+                return None, f"HTTP {status}", None
+            for line in headers.split(b"\r\n")[1:]:
+                name, _, value = line.partition(b":")
+                if name.lower() == b"content-length":
+                    length = int(value)
+                    if not 0 <= length <= 4096:
+                        return None, "réponse trop longue", None
+                    body = await reader.readexactly(length)
+                    break
+            else:
+                body = bytearray()
+                while chunk := await reader.read(1024):
+                    body.extend(chunk)
+                    if len(body) > 4096:
+                        return None, "réponse trop longue", None
+            fields = dict(line.split(b"=", 1) for line in body.splitlines() if b"=" in line)
+            country = fields.get(b"loc")
+            if country == b"FR":
+                return public_ip(fields.get(b"ip", b"").decode("ascii")), "OK", connect_duration
+            return None, "hors FR" if country and len(country) == 2 else "pays absent", None
+    except TimeoutError:
+        return None, "délai dépassé", None
+    except ssl.SSLError:
+        return None, "échec TLS", None
+    except OSError:
+        return None, "échec connexion", None
+    except (ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        return None, "réponse invalide", None
+    finally:
+        if writer is not None:
+            writer.close()
+
+
+class Gateway:
+    def __init__(self):
+        self.console = Console()
+        self.live = {}
+        self.active_clients = 0
+        self.latencies = {}
+        self.last_used = {}
+        self.recent_failures = OrderedDict()
+        self.bans = {}
+        self.forced_from = None
+        self.routing_revision = 0
+        self.refresh_requested = asyncio.Event()
+        self.current = None
+        self.expires = 0
+        self.tls_context = ssl.create_default_context()
+        self.sources_done = 0
+        self.cycle = 0
+        self.state = "démarrage"
+        self.total = 0
+        self.retested = 0
+        self.retest_total = 0
+        self.results = Counter()
+        self.next_scan = 0
+        self.geoip = None
+        self.geoip_due = 0
+        self.source_count = len(SOURCES) + len(BROAD_SOURCES)
+
+    def observe_latency(self, relay, duration):
+        previous = self.latencies.get(relay, duration)
+        self.latencies[relay] = 0.60 * duration + 0.40 * previous
+
+    def route_allowed(self, relay, ip):
+        return (self.live.get(relay) == ip and self.bans.get(relay, 0) <= time.monotonic()
+                and ip != self.forced_from)
+
+    def active_bans(self, now):
+        self.bans = {relay: until for relay, until in self.bans.items() if until > now}
+        return self.bans
+
+    def describe_relay(self, relay, ip):
+        duration = self.latencies.get(relay)
+        return {"relay": str(relay), "exit_ip": ip,
+                "latency_ms": round(duration * 1000, 1) if duration is not None else None}
+
+    def admin(self, action, payload):
+        now = time.monotonic()
+        if action == "proxies":
+            proxies = [self.describe_relay(relay, ip) for relay, ip in self.live.items()
+                       if self.route_allowed(relay, ip)]
+            proxies.sort(key=lambda relay: (relay["latency_ms"] is None, relay["latency_ms"]))
+            return 200, {"proxies": proxies, "count": len(proxies)}
+        if action == "status":
+            return 200, {
+                "current": self.describe_relay(*self.current) if self.current else None,
+                "sticky_seconds": max(0, math.ceil(self.expires - now)) if self.current else 0,
+                "rotate_from": self.forced_from,
+                "available": sum(self.route_allowed(relay, ip) for relay, ip in self.live.items()),
+                "scan": self.cycle,
+                "phase": self.state,
+                "refresh_queued": self.refresh_requested.is_set(),
+            }
+        if action == "bans":
+            return 200, {"bans": [{"relay": str(relay), "seconds_left": math.ceil(until - now)}
+                                  for relay, until in self.active_bans(now).items()]}
+        if action == "refresh":
+            self.refresh_requested.set()
+            return 202, {"refresh_queued": True}
+        if action == "rotate":
+            if self.forced_from:
+                return 202, {"rotate_from": self.forced_from}
+            if not self.current:
+                return 409, {"error": "Aucun relais actif à remplacer"}
+            ip = self.current[1]
+            if not any(other_ip != ip and self.route_allowed(relay, other_ip)
+                       for relay, other_ip in self.live.items()):
+                return 409, {"error": "Aucune autre IP de sortie disponible"}
+            self.forced_from = ip
+            self.expires = 0
+            self.routing_revision += 1
+            return 202, {"rotate_from": ip}
+
+        relay = parse_admin_relay(payload.get("relay"))
+        if action == "unban":
+            removed = self.bans.pop(relay, 0) > now
+            return 200, {"relay": str(relay), "unbanned": removed}
+        if action == "ban":
+            seconds = payload.get("seconds")
+            if type(seconds) is not int or not 1 <= seconds <= MAX_BAN_SECONDS:
+                raise ValueError(f"seconds doit être un entier de 1 à {MAX_BAN_SECONDS}")
+            self.active_bans(now)
+            if len(self.bans) >= MAX_BANS and relay not in self.bans:
+                return 409, {"error": "Limite de bannissements atteinte"}
+            self.bans[relay] = now + seconds
+            if self.current and self.current[0] == relay:
+                self.current = None
+                self.expires = 0
+            self.routing_revision += 1
+            return 200, {"relay": str(relay), "banned_seconds": seconds}
+        if relay not in self.live or self.bans.get(relay, 0) > now:
+            return 409, {"error": "Relais indisponible ou banni"}
+        ip = self.live[relay]
+        self.current = (relay, ip)
+        self.expires = now + STICKY_TTL
+        self.forced_from = None
+        self.routing_revision += 1
+        return 200, self.describe_relay(relay, ip)
+
+    async def update_geoip(self):
+        if time.monotonic() < self.geoip_due:
+            return
+        self.console.log("[GEOIP] Lecture de la base française")
+        try:
+            self.geoip, release = await asyncio.to_thread(load_geoip)
+        except (OSError, EOFError, ValueError, csv.Error) as error:
+            self.geoip_due = time.monotonic() + 900
+            self.console.log(f"[GEOIP] Échec {error}")
+        else:
+            self.geoip_due = time.monotonic() + (86400 if release is None else 7 * 86400)
+            dataset = "CSV local" if release is None else f"DB-IP Lite {release} (db-ip.com)"
+            self.console.log(f"[GEOIP] {dataset}, {self.geoip.count} plages FR")
+
+    async def refresh(self):
+        self.cycle += 1
+        self.state = "sources"
+        self.sources_done = 0
+        self.console.log(f"[SCAN {self.cycle}] Recherche sur {self.source_count} flux")
+
+        async def download(name, fetch, *args):
+            try:
+                relays = await asyncio.to_thread(fetch, *args)
+                self.console.log(f"[SOURCE] {name} +{len(relays)} candidats")
+                return relays
+            except (OSError, ValueError, csv.Error) as error:
+                self.console.log(f"[SOURCE] {name} échec {error}")
+                return []
+            finally:
+                self.sources_done += 1
+
+        async def download_broad():
+            if not BROAD_SOURCES:
+                return []
+            await self.update_geoip()
+            if self.geoip is None:
+                self.sources_done += len(BROAD_SOURCES)
+                self.console.log(f"[GEOIP] {len(BROAD_SOURCES)} flux mondiaux ignorés sans base FR")
+                return []
+            return await asyncio.gather(*(
+                download(name, fetch_broad_source, url, protocol, self.geoip)
+                for name, url, protocol in BROAD_SOURCES
+            ))
+
+        broad, *batches = await asyncio.gather(
+            download_broad(), *(download(name, fetch_source, name, url) for name, url in SOURCES)
+        )
+        known = set(self.live)
+        candidates = dict.fromkeys(self.live)
+        for batch in [*batches, *broad]:
+            candidates.update(dict.fromkeys(batch))
+        self.state = "tests"
+        self.total = len(candidates)
+        self.retested = 0
+        self.retest_total = len(known)
+        self.results.clear()
+        self.console.log(f"[SCAN {self.cycle}] {self.total} candidats uniques, {self.retest_total} à retester")
+        slots = asyncio.Semaphore(PROBE_CONCURRENCY)
+
+        async def check(relay):
+            async with slots:
+                ip, outcome, duration = await probe_relay(relay, self.tls_context)
+            self.results[outcome] += 1
+            self.retested += relay in known
+            if ip:
+                self.live[relay] = ip
+                self.observe_latency(relay, duration)
+            else:
+                self.live.pop(relay, None)
+                self.latencies.pop(relay, None)
+            if self.current and self.current[0] == relay and self.current[1] != ip:
+                self.current = None
+
+        await asyncio.gather(*(check(relay) for relay in candidates))
+        healthy = {relay: self.live[relay] for relay in candidates if relay in self.live}
+        if len(healthy) > MAX_POOL_RELAYS:
+            current_relay = self.current[0] if self.current else None
+            kept = sorted(healthy, key=lambda relay: (relay != current_relay, self.latencies[relay]))
+            healthy = {relay: healthy[relay] for relay in kept[:MAX_POOL_RELAYS]}
+        self.live = healthy
+        self.latencies = {relay: duration for relay, duration in self.latencies.items() if relay in self.live}
+        self.last_used = {ip: self.last_used[ip] for ip in set(self.live.values()) if ip in self.last_used}
+        summary = ", ".join(f"{count} {result}" for result, count in self.results.most_common())
+        self.console.log(f"[POOL] {len(self.live)} relais, {len(set(self.live.values()))} IP FR"
+                         f" | {summary or 'aucun candidat'}")
+        self.next_scan = time.monotonic() + CHECK_INTERVAL
+        self.state = "attente"
+
+    async def status_loop(self):
+        while True:
+            if self.state == "sources":
+                progress = f"sources {self.sources_done}/{self.source_count}"
+            elif self.state == "tests":
+                done = self.results.total()
+                progress = (f"tests {done}/{self.total} ({self.results['OK']} OK), "
+                            f"retests {self.retested}/{self.retest_total}")
+            else:
+                remaining = max(0, int(self.next_scan - time.monotonic() + 0.999))
+                progress = f"prochain scan dans {remaining}s" if self.next_scan else "démarrage"
+            self.console.status(f"[{self.cycle}] {progress} | "
+                                f"{len(self.live)} relais / {len(set(self.live.values()))} IP FR")
+            await asyncio.sleep(STATUS_INTERVAL)
+
+    async def refresh_loop(self):
+        while True:
+            await self.refresh()
+            try:
+                async with asyncio.timeout(CHECK_INTERVAL):
+                    await self.refresh_requested.wait()
+            except TimeoutError:
+                pass
+            self.refresh_requested.clear()
+
+    async def first_tunnel(self, host, port, candidates, preferred, previous_ip):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CONNECT_BUDGET
+        attempted = 0
+        winner = None
+        transferred = False
+        jobs = []
+        failed = [asyncio.Event() for _ in candidates]
+
+        def remember_failure(key):
+            self.recent_failures[key] = time.monotonic() + RETRY_DELAY
+            self.recent_failures.move_to_end(key)
+            if len(self.recent_failures) > MAX_RECENT_FAILURES:
+                self.recent_failures.popitem(last=False)
+
+        async def dial(index, relay, ip):
+            nonlocal attempted
+            if index:
+                delay = BACKUP_DELAY * index
+                if preferred:
+                    delay += STICKY_HEAD_START - BACKUP_DELAY
+                elif ip == previous_ip and candidates[0][1] != previous_ip:
+                    delay = max(delay, STICKY_HEAD_START)
+                delay *= min(1.0, CONNECT_BUDGET / 3.0)
+                try:
+                    async with asyncio.timeout(delay):
+                        await failed[index - 1].wait()
+                except TimeoutError:
+                    pass
+            if not self.route_allowed(relay, ip):
+                failed[index].set()
+                return None
+            attempted += 1
+            started = time.monotonic()
+            key = (host, port, relay)
+            try:
+                reader, writer = await open_tunnel_via_proxy(relay, host, port)
+            except asyncio.CancelledError:
+                if loop.time() >= deadline:
+                    remember_failure(key)
+                raise
+            except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                remember_failure(key)
+                failed[index].set()
+                return None
+            if not self.route_allowed(relay, ip):
+                writer.close()
+                failed[index].set()
+                return None
+            self.recent_failures.pop(key, None)
+            duration = time.monotonic() - started
+            self.observe_latency(relay, duration)
+            return Tunnel(relay, ip, reader, writer, duration)
+
+        try:
+            async with asyncio.timeout_at(deadline):
+                async with asyncio.TaskGroup() as group:
+                    jobs = [group.create_task(dial(i, relay, ip))
+                            for i, (relay, ip) in enumerate(candidates)]
+                    for completed in asyncio.as_completed(jobs):
+                        winner = await completed
+                        if winner:
+                            for job in jobs:
+                                if not job.done():
+                                    job.cancel()
+                            break
+            transferred = True
+            return winner, attempted
+        except TimeoutError:
+            return None, attempted
+        finally:
+            for job in jobs:
+                if job.done() and not job.cancelled() and job.exception() is None:
+                    tunnel = job.result()
+                    if tunnel and (not transferred or tunnel is not winner):
+                        tunnel.writer.close()
+
+    async def connect(self, host, port):
+        started = time.monotonic()
+        target = authority(host, port)
+        previous = self.current
+        previous_expiry = self.expires
+        revision = self.routing_revision
+        previous_ip = self.forced_from or (previous[1] if previous else None)
+        rotating = bool(self.forced_from or (previous and started >= previous_expiry))
+
+        def rank(candidate):
+            relay, ip = candidate
+            cooling = self.recent_failures.get((host, port, relay), 0) > started
+            return (
+                cooling,
+                rotating and ip == previous_ip,
+                self.last_used.get(ip, 0) if rotating else 0,
+                self.latencies.get(relay, math.inf),
+            )
+
+        candidates = sorted(((relay, ip) for relay, ip in self.live.items() if self.route_allowed(relay, ip)),
+                            key=rank)
+        preferred = bool(previous and not rotating and previous in candidates and not rank(previous)[0])
+        if preferred:
+            candidates.remove(previous)
+            candidates.insert(0, previous)
+        tunnel, tried = await self.first_tunnel(host, port, candidates[:MAX_ATTEMPTS], preferred, previous_ip)
+        elapsed = (time.monotonic() - started) * 1000
+        if tunnel is not None and not self.route_allowed(tunnel.relay, tunnel.ip):
+            tunnel.writer.close()
+            tunnel = None
+        if tunnel is None:
+            self.console.log(f"[CONNECT] {target} 502 | {elapsed:.0f} ms, {tried} relais essayés")
+            return None, None
+
+        # Un autre client a pu sélectionner un relais pendant la connexion.
+        now = time.monotonic()
+        self.last_used[tunnel.ip] = now
+        if self.routing_revision == revision and self.current == previous and self.expires == previous_expiry:
+            candidate = (tunnel.relay, tunnel.ip)
+            if candidate != previous or rotating:
+                self.current = candidate
+                self.expires = now + STICKY_TTL
+                self.forced_from = None
+                if candidate != previous:
+                    self.console.log(f"[SWITCH] {tunnel.ip} via {tunnel.relay}")
+        self.console.log(f"[CONNECT] {target} 200 via {tunnel.relay} ({tunnel.ip}) | "
+                         f"{elapsed:.0f} ms total, {tunnel.duration * 1000:.0f} ms relais, {tried} tenté(s)")
+        return tunnel.reader, tunnel.writer
+
+
+async def pipe(reader, writer, idle=None):
+    loop = asyncio.get_running_loop()
+    while data := await reader.read(65536):
+        if idle is not None:
+            idle.reschedule(loop.time() + TUNNEL_IDLE_TIMEOUT)
+        writer.write(data)
+        await writer.drain()
+    if writer.can_write_eof():
+        writer.write_eof()
+    else:
+        writer.close()
+
+
+async def reply(writer, status):
+    if status == "200 Connection Established":
+        response = f"HTTP/1.1 {status}\r\n\r\n"
+    else:
+        response = f"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+    writer.write(response.encode("ascii"))
+    await writer.drain()
+
+
+async def admin_reply(writer, status, data, extra=b""):
+    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    headers = (
+        f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\n"
+        f"Content-Type: application/json; charset=utf-8\r\nContent-Length: {len(body)}\r\n"
+        "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n"
+    ).encode("ascii")
+    writer.write(headers + extra + b"\r\n" + body)
+    await writer.drain()
+
+
+def admin_local(peer, host_header):
+    if not peer or not ipaddress.ip_address(peer[0]).is_loopback:
+        return False
+    return bool(re.fullmatch(rb"(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?",
+                             host_header.lower()))
+
+
+async def handle_admin(reader, writer, gateway, method, path, request):
+    headers = {}
+    for line in request.split(b"\r\n")[1:-2]:
+        name, separator, value = line.partition(b":")
+        name = name.lower()
+        if not separator or not re.fullmatch(rb"[!#$%&'*+.^_`|~0-9a-z-]+", name):
+            await admin_reply(writer, 400, {"error": "En-tête HTTP invalide"})
+            return
+        if name in headers and name in {b"host", b"authorization", b"content-length", b"content-type"}:
+            await admin_reply(writer, 400, {"error": "En-tête HTTP dupliqué"})
+            return
+        headers[name] = value.strip(b" \t")
+
+    if ADMIN_TOKEN:
+        scheme, _, supplied = headers.get(b"authorization", b"").partition(b" ")
+        if scheme.lower() != b"bearer" or not hmac.compare_digest(supplied, ADMIN_TOKEN):
+            await admin_reply(writer, 401, {"error": "Jeton Bearer requis"}, b"WWW-Authenticate: Bearer\r\n")
+            return
+    elif not admin_local(writer.get_extra_info("peername"), headers.get(b"host", b"")):
+        await admin_reply(writer, 403, {"error": "Administration locale sans jeton"})
+        return
+
+    action = path[len(ADMIN_PREFIX):]
+    allowed = ADMIN_METHODS.get(action)
+    if allowed is None:
+        await admin_reply(writer, 404, {"error": "Commande inconnue"})
+        return
+    if method != allowed:
+        await admin_reply(writer, 405, {"error": "Méthode refusée"}, b"Allow: " + allowed + b"\r\n")
+        return
+    if b"transfer-encoding" in headers or b"expect" in headers:
+        await admin_reply(writer, 400, {"error": "En-tête HTTP non pris en charge"})
+        return
+
+    payload = {}
+    if method == b"POST":
+        content_type = headers.get(b"content-type", b"").partition(b";")[0].strip().lower()
+        if content_type != b"application/json":
+            await admin_reply(writer, 415, {"error": "Content-Type application/json requis"})
+            return
+        length = headers.get(b"content-length", b"")
+        if not length.isdigit():
+            await admin_reply(writer, 411, {"error": "Content-Length requis"})
+            return
+        if len(length) > 4 or int(length) > MAX_ADMIN_BODY:
+            await admin_reply(writer, 413, {"error": "Corps de requête trop long"})
+            return
+        try:
+            async with asyncio.timeout(CLIENT_TIMEOUT):
+                payload = json.loads(await reader.readexactly(int(length)))
+        except TimeoutError:
+            await admin_reply(writer, 408, {"error": "Délai de lecture dépassé"})
+            return
+        except (ValueError, RecursionError, asyncio.IncompleteReadError):
+            await admin_reply(writer, 400, {"error": "JSON invalide"})
+            return
+        if not isinstance(payload, dict):
+            await admin_reply(writer, 400, {"error": "Objet JSON requis"})
+            return
+
+    action = action.decode("ascii")
+    try:
+        status, data = gateway.admin(action, payload)
+    except ValueError as error:
+        status, data = 400, {"error": str(error)}
+    gateway.console.log(f"[ADMIN] {method.decode('ascii')} {action} {status}")
+    await admin_reply(writer, status, data)
+
+
+async def handle_client(client_reader, client_writer, gateway):
+    if gateway.active_clients >= MAX_CLIENTS:
+        try:
+            async with asyncio.timeout(CLIENT_TIMEOUT):
+                await reply(client_writer, "503 Service Unavailable")
+        except (OSError, TimeoutError):
+            pass
+        finally:
+            client_writer.close()
+        return
+    gateway.active_clients += 1
+    upstream_writer = None
+    try:
+        async with asyncio.timeout(CLIENT_TIMEOUT):
+            request = await client_reader.readuntil(b"\r\n\r\n")
+        parts = request.split(b"\r\n", 1)[0].split()
+        if len(parts) != 3 or parts[2] not in (b"HTTP/1.0", b"HTTP/1.1"):
+            await reply(client_writer, "400 Bad Request")
+            return
+        if parts[1].startswith(ADMIN_PREFIX):
+            await handle_admin(client_reader, client_writer, gateway, parts[0], parts[1], request)
+            return
+        if parts[0] != b"CONNECT":
+            await reply(client_writer, "405 Method Not Allowed")
+            return
+        target = AUTHORITY.fullmatch(parts[1])
+        if target is None or not 1 <= int(target[2]) <= 65535:
+            await reply(client_writer, "400 Bad Request")
+            return
+        host = target[1].decode("ascii")
+        if host.startswith("["):
+            try:
+                host = str(ipaddress.IPv6Address(host[1:-1]))
+            except ipaddress.AddressValueError:
+                await reply(client_writer, "400 Bad Request")
+                return
+
+        upstream_reader, upstream_writer = await gateway.connect(host, int(target[2]))
+        if upstream_writer is None:
+            await reply(client_writer, "502 Bad Gateway")
+            return
+        await reply(client_writer, "200 Connection Established")
+        try:
+            async with asyncio.timeout(TUNNEL_IDLE_TIMEOUT) as idle:
+                async with asyncio.TaskGroup() as pipes:
+                    pipes.create_task(pipe(client_reader, upstream_writer, idle))
+                    pipes.create_task(pipe(upstream_reader, client_writer, idle))
+        except* OSError:
+            pass
+    except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
+        pass
+    finally:
+        if upstream_writer is not None:
+            upstream_writer.close()
+        client_writer.close()
+        gateway.active_clients -= 1
+
+
+async def main():
+    if not math.isfinite(CONNECT_BUDGET) or CONNECT_BUDGET <= 0:
+        raise SystemExit("GATEWAY_CONNECT_BUDGET doit être une durée positive en secondes")
+    if MAX_CLIENTS < 1:
+        raise SystemExit("GATEWAY_MAX_CLIENTS doit être un entier positif")
+    if not math.isfinite(TUNNEL_IDLE_TIMEOUT) or TUNNEL_IDLE_TIMEOUT <= 0:
+        raise SystemExit("GATEWAY_IDLE_TIMEOUT doit être une durée positive en secondes")
+    gateway = Gateway()
+    server = await asyncio.start_server(
+        lambda reader, writer: handle_client(reader, writer, gateway),
+        LISTEN_HOST,
+        LISTEN_PORT,
+        limit=16 * 1024,
+    )
+    gateway.console.log(f"[GATEWAY] Proxy CONNECT sur {LISTEN_HOST}:{LISTEN_PORT}")
+    try:
+        async with server, asyncio.TaskGroup() as tasks:
+            tasks.create_task(gateway.refresh_loop())
+            tasks.create_task(gateway.status_loop())
+            await server.serve_forever()
+    finally:
+        gateway.console.finish()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
