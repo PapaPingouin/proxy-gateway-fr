@@ -2,6 +2,19 @@
 
 Proxy HTTP `CONNECT` pour faire transiter des connexions HTTPS via des relais publics dont l’IP de sortie est en France. La passerelle actualise son pool, teste les relais en TLS, les classe par latence et bascule automatiquement en cas de panne. L’IP est conservée jusqu’à 10 minutes tant que le relais répond assez vite. Les cookies restent gérés par le navigateur ou le client HTTPS.
 
+## Architecture
+
+```mermaid
+flowchart TB
+    client[Client HTTPS] -->|CONNECT| gateway["Gateway · port 8888"]
+    admin[Administration] -->|API JSON| gateway
+    sources[Listes publiques] --> scan[Tests TLS et géolocalisation]
+    scan --> pool[Relais français validés]
+    pool -->|Sélection et basculement| gateway
+    gateway --> relay[Relais sélectionné]
+    relay --> site[Site HTTPS]
+```
+
 ## Installation
 
 Ouvre un shell **root dans le LXC** ou sur le serveur. LXC Alpine avec OpenRC ou Debian 12+ avec systemd, Python 3.11+ installé automatiquement.
