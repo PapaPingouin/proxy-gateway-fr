@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="452" viewBox="0 0 1000 452" role="img" aria-labelledby="titre description">
+  <title id="titre">Architecture de Proxy Gateway FR</title>
+  <desc id="description">En bas, le client ouvre un tunnel CONNECT vers la passerelle. Le trafic remonte vers un relais français sélectionné, puis vers le site HTTPS. À droite, la passerelle collecte les listes, teste et reteste les relais pour vérifier leur pays et leur latence, classe le pool français et suit les résultats.</desc>
+  <defs>
+    <marker id="fleche-trafic" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9" fill="#2159a6"/>
+    </marker>
+    <marker id="fleche-pool" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9" fill="#007c70"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="998" height="450" rx="22" fill="#f3f6fa" stroke="#d7e0ec"/>
+  <rect x="40" y="111" width="920" height="243" rx="18" fill="#fff" stroke="#bfcde0" stroke-width="1.5"/>
+
+  <g fill="none" stroke="#2159a6" stroke-width="2.5" stroke-linejoin="round" marker-end="url(#fleche-trafic)">
+    <path d="M 180,385 V 319"/>
+    <path d="M 100,229 V 48 H 147"/>
+    <path d="M 383,48 H 489"/>
+  </g>
+  <g fill="none" stroke="#007c70" stroke-width="2.3" stroke-linejoin="round" marker-end="url(#fleche-pool)">
+    <path d="M 513,195 H 528"/>
+    <path d="M 713,195 H 728"/>
+    <path d="M 824,234 V 274 H 287"/>
+  </g>
+
+  <g font-family="system-ui, DejaVu Sans, sans-serif">
+    <g fill="#eaf2fe" stroke="#adc5e9">
+      <rect x="153" y="22" width="230" height="52" rx="11"/>
+      <rect x="495" y="22" width="222" height="52" rx="11"/>
+      <rect x="73" y="388" width="214" height="43" rx="10"/>
+    </g>
+    <g font-size="16" font-weight="700" fill="#182d48" text-anchor="middle">
+      <text x="268" y="53">Relais français actif</text>
+      <text x="606" y="53">Site HTTPS cible</text>
+      <text x="180" y="415">Client HTTPS</text>
+    </g>
+    <g font-size="13" font-weight="600" fill="#2159a6">
+      <text x="436" y="37" text-anchor="middle">IP de sortie</text>
+      <text x="189" y="375">CONNECT</text>
+    </g>
+
+    <text x="124" y="144" font-size="20" font-weight="700" fill="#182d48">Proxy Gateway FR</text>
+    <text x="350" y="144" font-size="13" font-weight="600" fill="#485d75">port 8888</text>
+
+    <rect x="73" y="229" width="208" height="86" rx="11" fill="#eaf2fe" stroke="#adc5e9"/>
+    <text x="89" y="255" font-size="16" font-weight="700" fill="#182d48">Routage HTTPS</text>
+    <text x="89" y="276" font-size="13" fill="#354a62">Même IP jusqu’à 10 min</text>
+    <text x="89" y="296" font-size="13" fill="#354a62">Rotation et basculement</text>
+
+    <g fill="#eef8f5" stroke="#a9d2c8">
+      <rect x="333" y="158" width="180" height="76" rx="11"/>
+      <rect x="533" y="158" width="180" height="76" rx="11"/>
+      <rect x="733" y="158" width="182" height="76" rx="11"/>
+    </g>
+    <g font-size="16" font-weight="700" fill="#163d39">
+      <text x="348" y="184">Collecte</text>
+      <text x="548" y="184">Tests et retests</text>
+      <text x="748" y="184">Pool français</text>
+    </g>
+    <g font-size="13" fill="#354a62">
+      <text x="348" y="206">Listes publiques</text>
+      <text x="348" y="223">et déduplication</text>
+      <text x="548" y="206">IP de sortie vérifiée</text>
+      <text x="548" y="223">en HTTPS</text>
+      <text x="748" y="206">Relais disponibles</text>
+      <text x="748" y="223">classés par latence</text>
+    </g>
+
+    <text x="560" y="264" font-size="13" font-weight="600" fill="#007c70" text-anchor="middle">Choix du relais</text>
+    <line x1="333" x2="915" y1="295" y2="295" stroke="#dce5ec"/>
+    <text x="333" y="319" font-size="13" font-weight="700" fill="#182d48">Suivi</text>
+    <text x="374" y="319" font-size="13" fill="#354a62">Scans, retests, latence</text>
+    <text x="629" y="319" font-size="13" font-weight="700" fill="#182d48">API</text>
+    <text x="663" y="319" font-size="13" fill="#354a62">Statut, rotation forcée, bannissement</text>
+  </g>
+</svg>
