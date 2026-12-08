@@ -4,33 +4,7 @@ Proxy HTTP `CONNECT` pour faire transiter des connexions HTTPS via des relais pu
 
 ## Architecture
 
-```mermaid
-flowchart BT
-    client[Client HTTPS]
-    site[Site de destination]
-    sources[Listes de relais publics]
-    admin[API d’administration]
-
-    subgraph gateway["Proxy Gateway FR · port 8888"]
-        scan["Collecte et déduplication"]
-        health["Tests et retests HTTPS · pays et latence"]
-        pool["Pool français · classement par latence"]
-        route["Sélection du relais · affinité jusqu’à 10 min"]
-        status["Suivi · scans, retests et latence"]
-
-        scan --> health --> pool --> route
-        health -.-> status
-        route -.-> status
-    end
-
-    client -->|CONNECT| route
-    sources --> scan
-    admin -.->|Rotation forcée ou ban| route
-    route -->|Rotation ou basculement automatique| relay[Relais français sélectionné]
-    relay -->|IP de sortie| site
-    client ~~~ sources
-    client ~~~ admin
-```
+![Trajet HTTPS à gauche, de bas en haut. À droite, collecte, tests, classement des relais et suivi.](docs/architecture.svg)
 
 ## Installation
 
