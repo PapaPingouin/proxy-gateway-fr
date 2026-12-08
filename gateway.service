@@ -1,0 +1,17 @@
+[Unit]
+Description=Proxy Gateway FR
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=gateway
+WorkingDirectory=/opt/gateway
+EnvironmentFile=/etc/proxy-gateway-fr.env
+ExecStart=/usr/bin/python3 -u /opt/gateway/gateway.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

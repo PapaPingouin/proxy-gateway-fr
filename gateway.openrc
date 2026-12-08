@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+
+description="Proxy Gateway FR"
+supervisor="supervise-daemon"
+command="/usr/bin/python3"
+command_args="-u /opt/gateway/gateway.py"
+command_user="gateway"
+directory="/opt/gateway"
+required_files="/opt/gateway/gateway.py /etc/proxy-gateway-fr.env"
+
+if [ -r /etc/proxy-gateway-fr.env ]; then
+    set -a
+    . /etc/proxy-gateway-fr.env
+    set +a
+fi
+
+respawn_delay=5
+respawn_max=0
+output_logger="logger -t gateway"
+error_logger="logger -t gateway -p daemon.err"
+
+depend() {
+    need net
+    use logger
+}
