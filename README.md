@@ -64,4 +64,41 @@ curl -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN" --json '{}' "$api/rotate"
 
 Copie la valeur exacte de `relay` renvoyée par `/proxies`. Les changements concernent les nouveaux tunnels. Les bannissements sont gardés en mémoire jusqu’à expiration ou redémarrage.
 
+## Monitoring Prometheus
+
+L’endpoint `GET /metrics` répond sur le même port que le proxy, sans jeton API et sans dépendance Python supplémentaire. `/_gateway/metrics` est aussi disponible. Les métriques sont agrégées et ne contiennent aucune IP de relais, destination ni jeton. Les autres routes d’administration gardent leur authentification.
+
+```yaml
+scrape_configs:
+  - job_name: proxy-gateway-fr
+    scrape_interval: 15s
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['IP_DU_LXC:8888']
+```
+
+| Métrique | Information |
+|---|---|
+| `gateway_tunnels_active` | Tunnels HTTPS ouverts |
+| `gateway_pool_available_relays` / `gateway_pool_exit_ips` | Relais utilisables et IP de sortie distinctes |
+| `gateway_connect_requests_total{status="200"}` / `status="502"` | Connexions réussies et échecs de routage |
+| `gateway_connect_duration_seconds` | Histogramme du délai total d’ouverture d’un tunnel |
+| `gateway_relay_connect_duration_seconds` | Histogramme du délai du relais retenu |
+| `gateway_traffic_bytes_total` | Volume montant et descendant |
+| `gateway_relay_selections_total` / `gateway_bans_active` | Changements de relais et bannissements actifs |
+| `gateway_probes_total` / `gateway_source_fetches_total` | Résultats cumulés des tests et récupérations |
+| `gateway_scan_last_completed_timestamp_seconds` | Dernier scan terminé (timestamp Unix) |
+
+Deux exemples PromQL pour Grafana :
+
+```promql
+histogram_quantile(0.95, sum by (le) (rate(gateway_connect_duration_seconds_bucket{status="200"}[5m])))
+```
+
+```promql
+sum(rate(gateway_connect_requests_total{status="502"}[5m]))
+```
+
+Les compteurs sont conservés en mémoire depuis le démarrage et repartent à zéro au redémarrage. Des places de connexion sont réservées pour que le scrape reste possible lorsque la limite habituelle des clients est atteinte.
+
 La géolocalisation des listes mondiales utilise [DB-IP Lite](https://db-ip.com/db/download/ip-to-country-lite), sous licence CC BY 4.0. Chaque IP de sortie est ensuite vérifiée par une requête HTTPS.
