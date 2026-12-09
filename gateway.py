@@ -16,7 +16,7 @@ import struct
 import sys
 import time
 import urllib.request
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -40,6 +40,7 @@ CHECK_INTERVAL = 120
 STATUS_INTERVAL = 10
 CONNECT_TIMEOUT = 4
 MAX_CLIENTS = int(os.getenv("GATEWAY_MAX_CLIENTS", "256"))
+METRICS_RESERVED_CLIENTS = 4
 TUNNEL_IDLE_TIMEOUT = float(os.getenv("GATEWAY_IDLE_TIMEOUT", "300"))
 MAX_POOL_RELAYS = 512
 CONNECT_BUDGET = float(os.getenv("GATEWAY_CONNECT_BUDGET", "3.0"))
@@ -121,6 +122,28 @@ class Console:
         if self.status_visible:
             print(flush=True)
             self.status_visible = False
+
+
+class DurationHistogram:
+    bounds = (0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 3, 5, 10)
+
+    def __init__(self):
+        self.buckets = [0] * (len(self.bounds) + 1)
+        self.total = 0.0
+
+    def observe(self, seconds):
+        self.buckets[bisect_left(self.bounds, seconds)] += 1
+        self.total += seconds
+
+    def samples(self, name, label=""):
+        labels = f"{label}," if label else ""
+        count = 0
+        for bound, frequency in zip((*self.bounds, "+Inf"), self.buckets):
+            count += frequency
+            yield f'{name}_bucket{{{labels}le="{bound}"}} {count}'
+        suffix = "{" + label + "}" if label else ""
+        yield f"{name}_sum{suffix} {self.total}"
+        yield f"{name}_count{suffix} {count}"
 
 
 def open_url(url):
@@ -409,6 +432,17 @@ class Gateway:
         self.console = Console()
         self.live = {}
         self.active_clients = 0
+        self.active_tunnels = 0
+        self.started_at = time.monotonic()
+        self.rejected_clients = 0
+        self.selections = 0
+        self.traffic_bytes = Counter()
+        self.connect_duration = {code: DurationHistogram() for code in (200, 502)}
+        self.relay_duration = DurationHistogram()
+        self.probe_totals = Counter()
+        self.source_totals = Counter()
+        self.scan_completed_at = 0
+        self.scan_duration = 0
         self.latencies = {}
         self.last_used = {}
         self.recent_failures = OrderedDict()
@@ -447,6 +481,62 @@ class Gateway:
         duration = self.latencies.get(relay)
         return {"relay": str(relay), "exit_ip": ip,
                 "latency_ms": round(duration * 1000, 1) if duration is not None else None}
+
+    def metrics(self):
+        """Export Prometheus agrégé, à cardinalité fixe, sans IP ni destination."""
+        lines = []
+
+        def family(name, kind, help_text, samples):
+            name = "gateway_" + name
+            lines.extend((f"# HELP {name} {help_text}", f"# TYPE {name} {kind}"))
+            lines.extend(f"{name}{suffix} {value}" for suffix, value in samples)
+
+        def gauge(name, help_text, value, kind="gauge"):
+            family(name, kind, help_text, [("", value)])
+
+        available = {relay: ip for relay, ip in self.live.items() if self.route_allowed(relay, ip)}
+        gauge("uptime_seconds", "Time since process start.", time.monotonic() - self.started_at)
+        gauge("clients_active", "Open client connections including this scrape.", self.active_clients)
+        gauge("client_limit", "Configured regular client connection limit.", MAX_CLIENTS)
+        gauge("clients_rejected_total", "Connections rejected by the client limit.",
+              self.rejected_clients, "counter")
+        gauge("tunnels_active", "Established HTTPS CONNECT tunnels.", self.active_tunnels)
+        gauge("pool_relays", "Validated relays before routing exclusions.", len(self.live))
+        gauge("pool_available_relays", "Validated relays eligible for new tunnels.", len(available))
+        gauge("pool_exit_ips", "Distinct eligible exit IP addresses.", len(set(available.values())))
+        family("pool_relays_by_protocol", "gauge", "Eligible relays per protocol.",
+               [(f'{{protocol="{protocol}"}}', sum(relay.protocol == protocol for relay in available))
+                for protocol in sorted(PROTOCOLS)])
+        now = time.monotonic()
+        gauge("bans_active", "Unexpired relay bans.", sum(until > now for until in self.bans.values()))
+        gauge("relay_selections_total", "Changes to the selected relay, including initial selection.",
+              self.selections, "counter")
+        gauge("scan_in_progress", "Whether a relay scan is running.", int(self.state in ("sources", "tests")))
+        gauge("scans_total", "Relay scans started.", self.cycle, "counter")
+        gauge("scan_candidates", "Number of candidates in the current or most recent scan.", self.total)
+        gauge("scan_tested", "Completed probes in the current or most recent scan.", self.results.total())
+        gauge("scan_retested", "Completed retests in the current or most recent scan.", self.retested)
+        gauge("scan_last_completed_timestamp_seconds", "Unix timestamp of the last completed scan.", self.scan_completed_at)
+        gauge("scan_last_duration_seconds", "Duration of the last completed scan.", self.scan_duration)
+        family("probes_total", "counter", "Relay probes since startup, including retests.",
+               [(f'{{result="{result}"}}', self.probe_totals[result])
+                for result in ("ok", "outside_fr", "failed")])
+        family("source_fetches_total", "counter", "Source downloads since startup.",
+               [(f'{{result="{result}"}}', self.source_totals[result]) for result in ("ok", "failed", "skipped")])
+        family("traffic_bytes_total", "counter", "Tunnel bytes forwarded, by direction.",
+               [(f'{{direction="{direction}"}}', self.traffic_bytes[direction])
+                for direction in ("upload", "download")])
+        family("connect_requests_total", "counter", "Routed CONNECT requests by outcome.",
+               [(f'{{status="{code}"}}', sum(histogram.buckets)) for code, histogram in self.connect_duration.items()])
+        for name, help_text, histograms in (
+            ("gateway_connect_duration_seconds", "Total CONNECT routing duration, including retries.",
+             [(f'status="{code}"', hist) for code, hist in self.connect_duration.items()]),
+            ("gateway_relay_connect_duration_seconds", "Winning relay connection duration.", [("", self.relay_duration)]),
+        ):
+            lines.extend((f"# HELP {name} {help_text}", f"# TYPE {name} histogram"))
+            for label, histogram in histograms:
+                lines.extend(histogram.samples(name, label))
+        return ("\n".join(lines) + "\n").encode("utf-8")
 
     def admin(self, action, payload):
         now = time.monotonic()
@@ -505,6 +595,8 @@ class Gateway:
         if relay not in self.live or self.bans.get(relay, 0) > now:
             return 409, {"error": "Relais indisponible ou banni"}
         ip = self.live[relay]
+        if self.current != (relay, ip):
+            self.selections += 1
         self.current = (relay, ip)
         self.expires = now + STICKY_TTL
         self.forced_from = None
@@ -526,6 +618,7 @@ class Gateway:
             self.console.log(f"[GEOIP] {dataset}, {self.geoip.count} plages FR")
 
     async def refresh(self):
+        started = time.monotonic()
         self.cycle += 1
         self.state = "sources"
         self.sources_done = 0
@@ -534,9 +627,11 @@ class Gateway:
         async def download(name, fetch, *args):
             try:
                 relays = await asyncio.to_thread(fetch, *args)
+                self.source_totals["ok"] += 1
                 self.console.log(f"[SOURCE] {name} +{len(relays)} candidats")
                 return relays
             except (OSError, ValueError, csv.Error) as error:
+                self.source_totals["failed"] += 1
                 self.console.log(f"[SOURCE] {name} échec {error}")
                 return []
             finally:
@@ -548,6 +643,7 @@ class Gateway:
             await self.update_geoip()
             if self.geoip is None:
                 self.sources_done += len(BROAD_SOURCES)
+                self.source_totals["skipped"] += len(BROAD_SOURCES)
                 self.console.log(f"[GEOIP] {len(BROAD_SOURCES)} flux mondiaux ignorés sans base FR")
                 return []
             return await asyncio.gather(*(
@@ -574,6 +670,7 @@ class Gateway:
             async with slots:
                 ip, outcome, duration = await probe_relay(relay, self.tls_context)
             self.results[outcome] += 1
+            self.probe_totals["ok" if ip else "outside_fr" if outcome == "hors FR" else "failed"] += 1
             self.retested += relay in known
             if ip:
                 self.live[relay] = ip
@@ -598,6 +695,8 @@ class Gateway:
                          f" | {summary or 'aucun candidat'}")
         self.next_scan = time.monotonic() + CHECK_INTERVAL
         self.state = "attente"
+        self.scan_completed_at = time.time()
+        self.scan_duration = time.monotonic() - started
 
     async def status_loop(self):
         while True:
@@ -732,6 +831,7 @@ class Gateway:
             tunnel.writer.close()
             tunnel = None
         if tunnel is None:
+            self.connect_duration[502].observe(elapsed / 1000)
             self.console.log(f"[CONNECT] {target} 502 | {elapsed:.0f} ms, {tried} relais essayés")
             return None, None
 
@@ -745,19 +845,24 @@ class Gateway:
                 self.expires = now + STICKY_TTL
                 self.forced_from = None
                 if candidate != previous:
+                    self.selections += 1
                     self.console.log(f"[SWITCH] {tunnel.ip} via {tunnel.relay}")
+        self.connect_duration[200].observe(elapsed / 1000)
+        self.relay_duration.observe(tunnel.duration)
         self.console.log(f"[CONNECT] {target} 200 via {tunnel.relay} ({tunnel.ip}) | "
                          f"{elapsed:.0f} ms total, {tunnel.duration * 1000:.0f} ms relais, {tried} tenté(s)")
         return tunnel.reader, tunnel.writer
 
 
-async def pipe(reader, writer, idle=None):
+async def pipe(reader, writer, idle=None, traffic=None, direction=None):
     loop = asyncio.get_running_loop()
     while data := await reader.read(65536):
         if idle is not None:
             idle.reschedule(loop.time() + TUNNEL_IDLE_TIMEOUT)
         writer.write(data)
         await writer.drain()
+        if traffic is not None:
+            traffic[direction] += len(data)
     if writer.can_write_eof():
         writer.write_eof()
     else:
@@ -770,6 +875,21 @@ async def reply(writer, status):
     else:
         response = f"HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     writer.write(response.encode("ascii"))
+    await writer.drain()
+
+
+async def metrics_reply(writer, gateway, method):
+    if method != b"GET":
+        await reply(writer, "405 Method Not Allowed")
+        return
+    payload = gateway.metrics()
+    headers = (
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"
+        f"Content-Length: {len(payload)}\r\n"
+        "Cache-Control: no-store\r\nConnection: close\r\n\r\n"
+    ).encode("ascii")
+    writer.write(headers + payload)
     await writer.drain()
 
 
@@ -861,7 +981,8 @@ async def handle_admin(reader, writer, gateway, method, path, request):
 
 
 async def handle_client(client_reader, client_writer, gateway):
-    if gateway.active_clients >= MAX_CLIENTS:
+    if gateway.active_clients >= MAX_CLIENTS + METRICS_RESERVED_CLIENTS:
+        gateway.rejected_clients += 1
         try:
             async with asyncio.timeout(CLIENT_TIMEOUT):
                 await reply(client_writer, "503 Service Unavailable")
@@ -870,6 +991,7 @@ async def handle_client(client_reader, client_writer, gateway):
         finally:
             client_writer.close()
         return
+    reserved = gateway.active_clients >= MAX_CLIENTS
     gateway.active_clients += 1
     upstream_writer = None
     try:
@@ -878,6 +1000,15 @@ async def handle_client(client_reader, client_writer, gateway):
         parts = request.split(b"\r\n", 1)[0].split()
         if len(parts) != 3 or parts[2] not in (b"HTTP/1.0", b"HTTP/1.1"):
             await reply(client_writer, "400 Bad Request")
+            return
+        if parts[1] in (b"/metrics", b"/_gateway/metrics"):
+            async with asyncio.timeout(CLIENT_TIMEOUT):
+                await metrics_reply(client_writer, gateway, parts[0])
+            return
+        if reserved:
+            gateway.rejected_clients += 1
+            async with asyncio.timeout(CLIENT_TIMEOUT):
+                await reply(client_writer, "503 Service Unavailable")
             return
         if parts[1].startswith(ADMIN_PREFIX):
             await handle_admin(client_reader, client_writer, gateway, parts[0], parts[1], request)
@@ -902,13 +1033,17 @@ async def handle_client(client_reader, client_writer, gateway):
             await reply(client_writer, "502 Bad Gateway")
             return
         await reply(client_writer, "200 Connection Established")
+        gateway.active_tunnels += 1
         try:
-            async with asyncio.timeout(TUNNEL_IDLE_TIMEOUT) as idle:
-                async with asyncio.TaskGroup() as pipes:
-                    pipes.create_task(pipe(client_reader, upstream_writer, idle))
-                    pipes.create_task(pipe(upstream_reader, client_writer, idle))
-        except* OSError:
-            pass
+            try:
+                async with asyncio.timeout(TUNNEL_IDLE_TIMEOUT) as idle:
+                    async with asyncio.TaskGroup() as pipes:
+                        pipes.create_task(pipe(client_reader, upstream_writer, idle, gateway.traffic_bytes, "upload"))
+                        pipes.create_task(pipe(upstream_reader, client_writer, idle, gateway.traffic_bytes, "download"))
+            except* OSError:
+                pass
+        finally:
+            gateway.active_tunnels -= 1
     except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
         pass
     finally:
