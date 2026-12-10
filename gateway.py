@@ -63,6 +63,10 @@ BACKUP_DELAY = 0.25
 RETRY_DELAY = 30
 MAX_RECENT_FAILURES = 1024
 PROBE_TIMEOUT = 8
+FALLBACK_PROBE_TIMEOUT = 6
+SOCKS4_VARIANT_TTL = 3600
+SOCKS4_VARIANT_LIMIT = 4096
+SOCKS4_FIRST_TIMEOUT = 1.5
 CLIENT_TIMEOUT = 5
 MAX_ATTEMPTS = 4
 MAX_PER_SOURCE = 512
@@ -74,6 +78,7 @@ MAX_FAILED_PROBES = 16384
 MAX_NEW_PROBES_PER_SCAN = 768
 SOURCE_LIMIT = 8 * 1024 * 1024
 TRACE_HOST = "www.cloudflare.com"
+FALLBACK_TRACE_HOST = "api64.ipify.org"
 SOURCE_PROVIDERS = {
     "proxyscrape": ("ProxyScrape", True, 120),
     "proxifly": ("Proxifly", True, 120),
@@ -87,6 +92,8 @@ SOURCE_PROVIDERS = {
     "dahono": ("Dahono", True, 600),
     "hideip": ("HideIP", False, 600),
     "gproxy": ("GProxy", False, 1800),
+    "proxyfree": ("Proxy-Free", True, 1800),
+    "hproxy48h": ("HProxy 48h", False, 1800),
 }
 
 
@@ -119,6 +126,8 @@ SOURCES = (
     ("Proxio", "https://raw.githubusercontent.com/proxio-io/proxy-list/main/all.json"),
     ("Dahono", "https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/proxies/proxies.json"),
     ("GProxy", "https://raw.githubusercontent.com/gproxynet/free-proxy-list/main/proxies.json"),
+    ("ProxyFree", "https://raw.githubusercontent.com/proxy-free/free-proxy-list/main/proxies.json"),
+    ("HProxy48h", "https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/all.csv"),
     *((f"HideIP {protocol}", f"https://raw.githubusercontent.com/zloi-user/hideip.me/main/{protocol}.txt")
       for protocol in ("http", "https", "socks4", "socks5", "connect")),
 )
@@ -300,9 +309,19 @@ def source_entries(name, payload):
         for row in rows:
             if row["country"] == "FR":
                 yield row["scheme"], row["ip"], row["port"]
+    elif name == "HProxy48h":
+        rows = csv.DictReader(payload.splitlines())
+        if not {"ip", "port", "protocols", "country"}.issubset(rows.fieldnames or ()):
+            raise ValueError("En-tête CSV HProxy inattendu")
+        for row in rows:
+            if row["country"] == "FR":
+                for protocol in (row["protocols"] or "").lower().split("|"):
+                    if protocol == "https":
+                        yield "http", row["ip"], row["port"]
+                    yield protocol, row["ip"], row["port"]
     else:
         rows = json.loads(payload)
-        if name == "Proxio" and isinstance(rows, dict):
+        if name in {"Proxio", "ProxyFree"} and isinstance(rows, dict):
             rows = rows.get("proxies")
         if not isinstance(rows, list):
             raise ValueError("Liste JSON attendue")
@@ -315,6 +334,10 @@ def source_entries(name, payload):
                 if (isinstance(country, dict) and country.get("iso_code") == "FR"
                         and not row.get("username") and not row.get("password")):
                     yield row.get("protocol"), row.get("host"), row.get("port")
+            elif name == "ProxyFree":
+                if row.get("country_code") == "FR" and isinstance(row.get("protocol"), str):
+                    protocol = row["protocol"].lower()
+                    yield ("http" if protocol == "https" else protocol), row.get("ip"), row.get("port")
             elif name in {"HProxy", "Proxio", "Dahono", "GProxy"}:
                 country = str(row.get("code") or row.get("country")).casefold()
                 if country not in ("fr", "france"):
@@ -423,7 +446,73 @@ def http_status(headers):
     return int(status)
 
 
+class ProxyConnectRefused(OSError):
+    """Le relais répond, mais refuse la destination demandée."""
+
+
+socks4_variants = OrderedDict()
+
+
+async def socks4_tunnel(relay, host, port):
+    async def attempt(use_socks4a):
+        writer = None
+        connected = False
+        try:
+            if literal is not None:
+                address, suffix = literal.packed, b""
+            elif use_socks4a:
+                address, suffix = b"\x00\x00\x00\x01", host.encode("ascii") + b"\x00"
+            else:
+                # SOCKS4 classique attend une IPv4 ; le TLS client garde son nom d'origine.
+                results = await asyncio.get_running_loop().getaddrinfo(
+                    host, None, family=socket.AF_INET, type=socket.SOCK_STREAM
+                )
+                if not results:
+                    raise OSError("Aucune IPv4 pour la destination SOCKS4")
+                address = ipaddress.IPv4Address(results[0][4][0]).packed
+                suffix = b""
+            reader, writer = await asyncio.open_connection(relay.host, relay.port)
+            writer.write(b"\x04\x01" + struct.pack("!H", port) + address + b"\x00" + suffix)
+            await writer.drain()
+            if (await reader.readexactly(8))[:2] != b"\x00\x5a":
+                raise ProxyConnectRefused("SOCKS4/4a CONNECT refusé")
+            connected = True
+            return reader, writer
+        finally:
+            if writer is not None and not connected:
+                writer.close()
+
+    try:
+        literal = ipaddress.IPv4Address(host)
+    except ipaddress.AddressValueError:
+        if ":" in host:
+            raise OSError("SOCKS4 ne prend pas en charge les destinations IPv6")
+        literal = None
+
+    async with asyncio.timeout(CONNECT_TIMEOUT):
+        if literal is not None:
+            return await attempt(False)
+        cached = socks4_variants.get(relay)
+        known = bool(cached and cached[1] > time.monotonic())
+        first = cached[0] if known else True
+        try:
+            async with asyncio.timeout(2.5 if known else SOCKS4_FIRST_TIMEOUT):
+                streams = await attempt(first)
+            variant = first
+        except (ProxyConnectRefused, asyncio.IncompleteReadError, ConnectionResetError,
+                BrokenPipeError, socket.gaierror, TimeoutError):
+            streams = await attempt(not first)
+            variant = not first
+        socks4_variants[relay] = (variant, time.monotonic() + SOCKS4_VARIANT_TTL)
+        socks4_variants.move_to_end(relay)
+        if len(socks4_variants) > SOCKS4_VARIANT_LIMIT:
+            socks4_variants.popitem(last=False)
+        return streams
+
+
 async def open_tunnel_via_proxy(relay, host, port):
+    if relay.protocol == "socks4":
+        return await socks4_tunnel(relay, host, port)
     writer = None
     connected = False
     try:
@@ -440,7 +529,7 @@ async def open_tunnel_via_proxy(relay, host, port):
                 await writer.drain()
                 headers = await reader.readuntil(b"\r\n\r\n")
                 if not 200 <= http_status(headers) < 300:
-                    raise OSError("HTTP CONNECT refusé")
+                    raise ProxyConnectRefused("HTTP CONNECT refusé")
             elif relay.protocol == "socks5":
                 writer.write(b"\x05\x01\x00")
                 await writer.drain()
@@ -457,26 +546,13 @@ async def open_tunnel_via_proxy(relay, host, port):
                 await writer.drain()
                 reply = await reader.readexactly(4)
                 if reply[:3] != b"\x05\x00\x00":
-                    raise OSError("SOCKS5 CONNECT refusé")
+                    raise ProxyConnectRefused("SOCKS5 CONNECT refusé")
                 length = {1: 4, 4: 16}.get(reply[3])
                 if reply[3] == 3:
                     length = (await reader.readexactly(1))[0]
                 if length is None:
                     raise OSError("Adresse SOCKS5 invalide")
                 await reader.readexactly(length + 2)
-            else:
-                try:
-                    address = ipaddress.IPv4Address(host).packed
-                    suffix = b""
-                except ipaddress.AddressValueError:
-                    if ":" in host:
-                        raise OSError("SOCKS4 ne prend pas en charge les destinations IPv6")
-                    address = b"\x00\x00\x00\x01"
-                    suffix = host.encode("ascii") + b"\x00"
-                writer.write(b"\x04\x01" + struct.pack("!H", port) + address + b"\x00" + suffix)
-                await writer.drain()
-                if (await reader.readexactly(8))[:2] != b"\x00\x5a":
-                    raise OSError("SOCKS4/4a CONNECT refusé")
         connected = True
         return reader, writer
     finally:
@@ -484,53 +560,95 @@ async def open_tunnel_via_proxy(relay, host, port):
             writer.close()
 
 
-async def probe_relay(relay, tls_context):
+async def probe_body(reader, headers):
+    fields = {}
+    for line in headers.split(b"\r\n")[1:]:
+        name, separator, value = line.partition(b":")
+        if separator:
+            fields[name.lower()] = value.strip().lower()
+    if fields.get(b"transfer-encoding") == b"chunked":
+        body = bytearray()
+        while True:
+            size = int((await reader.readline()).split(b";", 1)[0].strip(), 16)
+            if size < 0 or len(body) + size > 4096:
+                raise ValueError("Réponse trop longue")
+            if size == 0:
+                return bytes(body)
+            body.extend(await reader.readexactly(size))
+            if await reader.readexactly(2) != b"\r\n":
+                raise ValueError("Chunk HTTP invalide")
+    if b"content-length" in fields:
+        length = int(fields[b"content-length"])
+        if not 0 <= length <= 4096:
+            raise ValueError("Réponse trop longue")
+        return await reader.readexactly(length)
+    body = bytearray()
+    while chunk := await reader.read(1024):
+        body.extend(chunk)
+        if len(body) > 4096:
+            raise ValueError("Réponse trop longue")
+    return bytes(body)
+
+
+async def probe_endpoint(relay, tls_context, host, path, timeout, geoip=None):
     writer = None
     started = time.monotonic()
     try:
-        async with asyncio.timeout(PROBE_TIMEOUT):
-            reader, writer = await open_tunnel_via_proxy(relay, TRACE_HOST, 443)
+        async with asyncio.timeout(timeout):
+            reader, writer = await open_tunnel_via_proxy(relay, host, 443)
             connect_duration = time.monotonic() - started
-            await writer.start_tls(tls_context, server_hostname=TRACE_HOST)
+            await writer.start_tls(tls_context, server_hostname=host)
             writer.write(
-                f"GET /cdn-cgi/trace HTTP/1.0\r\nHost: {TRACE_HOST}\r\nConnection: close\r\n\r\n"
-                .encode("ascii")
+                f"GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii")
             )
             await writer.drain()
             headers = await reader.readuntil(b"\r\n\r\n")
             status = http_status(headers)
             if status != 200:
-                return None, f"HTTP {status}", None
-            for line in headers.split(b"\r\n")[1:]:
-                name, _, value = line.partition(b":")
-                if name.lower() == b"content-length":
-                    length = int(value)
-                    if not 0 <= length <= 4096:
-                        return None, "réponse trop longue", None
-                    body = await reader.readexactly(length)
-                    break
-            else:
-                body = bytearray()
-                while chunk := await reader.read(1024):
-                    body.extend(chunk)
-                    if len(body) > 4096:
-                        return None, "réponse trop longue", None
+                return None, f"HTTP {status}", None, True
+            body = await probe_body(reader, headers)
+            if geoip is not None:
+                response = json.loads(body)
+                if not isinstance(response, dict) or not isinstance(response.get("ip"), str):
+                    raise ValueError("Réponse ipify invalide")
+                ip = public_ip(response["ip"])
+                if ipaddress.ip_address(ip) in geoip:
+                    return ip, "OK", connect_duration, False
+                # Sans plage française connue, ne valide pas ce relais.
+                return None, "pays non confirmé", None, False
             fields = dict(line.split(b"=", 1) for line in body.splitlines() if b"=" in line)
             country = fields.get(b"loc")
             if country == b"FR":
-                return public_ip(fields.get(b"ip", b"").decode("ascii")), "OK", connect_duration
-            return None, "hors FR" if country and len(country) == 2 else "pays absent", None
+                return public_ip(fields.get(b"ip", b"").decode("ascii")), "OK", connect_duration, False
+            if country and re.fullmatch(rb"[A-Z]{2}", country) and country != b"XX":
+                return None, "hors FR", None, False
+            return None, "pays absent", None, True
+    except ProxyConnectRefused:
+        return None, "échec connexion", None, True
     except TimeoutError:
-        return None, "délai dépassé", None
+        return None, "délai dépassé", None, writer is not None
     except ssl.SSLError:
-        return None, "échec TLS", None
+        return None, "échec TLS", None, writer is not None
     except OSError:
-        return None, "échec connexion", None
-    except (ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
-        return None, "réponse invalide", None
+        return None, "échec connexion", None, writer is not None
+    except (TypeError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        return None, "réponse invalide", None, writer is not None
     finally:
         if writer is not None:
             writer.close()
+
+
+async def probe_relay(relay, tls_context, geoip=None, fallback_counts=None):
+    primary = await probe_endpoint(relay, tls_context, TRACE_HOST, "/cdn-cgi/trace", PROBE_TIMEOUT)
+    ip, outcome, duration, retry = primary
+    if ip or not retry or geoip is None:
+        return ip, outcome, duration
+    ip, outcome, duration, _ = await probe_endpoint(
+        relay, tls_context, FALLBACK_TRACE_HOST, "/?format=json", FALLBACK_PROBE_TIMEOUT, geoip
+    )
+    if fallback_counts is not None:
+        fallback_counts["ok" if ip else "unconfirmed" if outcome == "pays non confirmé" else "failed"] += 1
+    return ip, outcome, duration
 
 
 # Classification indicative : les ASN d'accès exigent également un PTR d'abonné.
@@ -788,6 +906,7 @@ class Gateway:
         self.connect_duration = {code: DurationHistogram() for code in (200, 502)}
         self.relay_duration = DurationHistogram()
         self.probe_totals = Counter()
+        self.fallback_probe_totals = Counter()
         self.source_totals = Counter()
         self.source_totals_by_provider = Counter()
         self.source_cache = {}
@@ -902,6 +1021,11 @@ class Gateway:
         family("probes_total", "counter", "Relay probes since startup, including retests.",
                [(f'{{result="{result}"}}', self.probe_totals[result])
                 for result in ("ok", "outside_fr", "failed")])
+        family("probe_fallback_total", "counter", "Secondary ipify probes by outcome.",
+               [(f'{{result="{result}"}}', self.fallback_probe_totals[result])
+                for result in ("ok", "unconfirmed", "failed")])
+        gauge("probe_fallback_available", "Whether the local French ranges are available for ipify probes.",
+              int(self.geoip is not None))
         family("source_fetches_total", "counter", "Source downloads since startup.",
                [(f'{{result="{result}"}}', self.source_totals[result]) for result in ("ok", "failed", "skipped")])
         providers = sorted(SOURCE_PROVIDERS.keys() | self.source_candidates.keys())
@@ -1061,9 +1185,9 @@ class Gateway:
                 self.sources_done += 1
 
         async def download_broad():
+            await self.update_geoip()
             if not BROAD_SOURCES:
                 return []
-            await self.update_geoip()
             if self.geoip is None:
                 self.sources_done += len(BROAD_SOURCES)
                 self.source_totals["skipped"] += len(BROAD_SOURCES)
@@ -1112,7 +1236,9 @@ class Gateway:
 
         async def check(relay):
             async with slots:
-                ip, outcome, duration = await probe_relay(relay, self.tls_context)
+                ip, outcome, duration = await probe_relay(
+                    relay, self.tls_context, self.geoip, self.fallback_probe_totals
+                )
             self.results[outcome] += 1
             self.probe_totals["ok" if ip else "outside_fr" if outcome == "hors FR" else "failed"] += 1
             self.retested += relay in known

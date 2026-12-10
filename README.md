@@ -48,6 +48,8 @@ L’installateur propose l’activation de chaque fournisseur, une question à l
 | [Dahono](https://github.com/Dahono-com/free-proxy-list) | `dahono` | ✅ | [JSON](https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/proxies/proxies.json) | 10 min |
 | [HideIP](https://github.com/zloi-user/hideip.me) | `hideip` | Facultatif | [HTTP](https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt), [HTTPS](https://raw.githubusercontent.com/zloi-user/hideip.me/main/https.txt), [CONNECT](https://raw.githubusercontent.com/zloi-user/hideip.me/main/connect.txt), [SOCKS4](https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks4.txt), [SOCKS5](https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks5.txt) | 10 min |
 | [GProxy](https://github.com/gproxynet/free-proxy-list) | `gproxy` | Facultatif | [JSON](https://raw.githubusercontent.com/gproxynet/free-proxy-list/main/proxies.json) | 30 min |
+| [Proxy-Free](https://github.com/proxy-free/free-proxy-list) | `proxyfree` | ✅ | [JSON](https://raw.githubusercontent.com/proxy-free/free-proxy-list/main/proxies.json) | 30 min |
+| [HProxy 48h](https://github.com/hproxy-com/free-proxy-list) | `hproxy48h` | Facultatif | [CSV élargi](https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/all.csv) | 30 min |
 
 Les données de [Proxmint](https://proxmint.com/free-proxies) et de [Proxio](https://proxio.io) sont attribuées à leurs fournisseurs respectifs (CC BY 4.0).
 
@@ -59,7 +61,15 @@ GATEWAY_SOURCES=proxyscrape,proxifly,hproxy,litport,hideip
 
 Les résultats des fournisseurs sont gardés temporairement en mémoire entre deux récupérations. Les doublons sont éliminés et les candidats filtrés sur la France avant les sondes HTTPS. Trois téléchargements au maximum s’exécutent simultanément, et jusqu’à 768 nouveaux relais sont testés par scan, en plus des retests du pool. Les relais qui échouent sont mis en pause 10 minutes (30 minutes pour une IP hors France). L’API `refresh` déclenche un scan en respectant ces délais.
 
-Les listes peuvent contenir les mêmes relais. Pour évaluer l’apport réel d’une source, compare `gateway_source_candidates`, `gateway_source_live_relays` et `gateway_source_unique_live_relays`. Ce dernier compte les relais opérationnels présents dans une seule des listes connues de la passerelle.
+Les listes peuvent contenir les mêmes relais. Le flux HProxy 48h ajoute des candidats ayant fonctionné récemment, y compris des relais momentanément indisponibles. Il peut augmenter le nombre de sondes en échec ; les pauses après échec restent appliquées. Pour évaluer l’apport réel d’une source, compare `gateway_source_candidates`, `gateway_source_live_relays` et `gateway_source_unique_live_relays`. Ce dernier compte les relais opérationnels présents dans une seule des listes connues de la passerelle.
+
+## Validation des relais
+
+Le test principal ouvre un tunnel HTTPS vers [Cloudflare Trace](https://www.cloudflare.com/cdn-cgi/trace), valide le certificat TLS du site et lit l’IP de sortie et le pays. Si le site est inaccessible alors que le relais répond, une seconde sonde HTTPS interroge [ipify](https://www.ipify.org/). L’IP réellement observée est alors comparée aux plages françaises DB-IP Lite chargées localement. Sans confirmation française, le relais reste exclu. Un pays étranger explicitement retourné par Cloudflare ne déclenche pas de seconde sonde. Si la base DB-IP est indisponible, le test Cloudflare continue seul.
+
+Pour SOCKS4, la passerelle tente SOCKS4a (résolution DNS distante), puis SOCKS4 classique si nécessaire (résolution IPv4 locale). Le mode fonctionnel est mémorisé pendant une heure pour éviter de répéter le double essai. Le nom TLS du site reste celui choisi par le client ou la sonde.
+
+Les pages [FineProxy](https://fineproxy.org/fr/free-proxies/europe/france/), [Geonix](https://free.geonix.com/fr/france/) et [Free-proxy.cz](http://free-proxy.cz/fr/) ont aussi été examinées ; aucun flux stable et exploitable automatiquement n’a pu être confirmé. [ProxyCore](https://proxycore.io/docs) réserve ses exports gratuits à des jetons temporaires d’évaluation.
 
 ## Modes de routage et classification
 
@@ -150,6 +160,8 @@ scrape_configs:
 | `gateway_source_candidates` / `gateway_source_live_relays` / `gateway_source_unique_live_relays` | Candidats, relais opérationnels et apport exclusif par fournisseur |
 | `gateway_source_fetches_by_source_total` | Récupérations par fournisseur et résultat |
 | `gateway_scan_cooldown_skipped` / `gateway_scan_deferred` | Candidats en pause et reportés au scan suivant |
+| `gateway_probe_fallback_total` | Résultats des sondes de secours ipify (`ok`, `unconfirmed`, `failed`) |
+| `gateway_probe_fallback_available` | Base locale française disponible pour la validation de secours |
 | `gateway_scan_last_completed_timestamp_seconds` | Dernier scan terminé (timestamp Unix) |
 
 Deux exemples PromQL pour Grafana :
