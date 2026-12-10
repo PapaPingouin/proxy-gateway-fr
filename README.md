@@ -99,11 +99,11 @@ Une seule passerelle entretient un pool commun. Chaque port dispose de son propr
 
 Une IP provisoirement non classée reste utilisable sur le port `all`. Un port spécialisé renvoie `502` lorsqu’aucun relais du type demandé ne répond. La classification est indicative : un ASN ou un nom DNS ne prouve pas la nature exacte de l’abonnement.
 
-La classification s’effectue uniquement sur l’IP de sortie validée, en arrière-plan avec un seul worker. [RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info) fournit le préfixe et l’ASN ; AS Overview fournit le nom de l’opérateur. Les résultats ASN sont réutilisés par CIDR. Les ASN d’hébergement connus suffisent pour le mode cloud ; les ASN d’accès sont croisés avec des motifs reverse DNS (Orange/Sosh, Free, SFR/RED, Numericable, Bouygues/B&You). En EU, des règles complémentaires ASN + PTR couvrent notamment [BT](https://ipinfo.io/86.189.131.10), [Virgin Media](https://ipinfo.io/ips/82.7.149.0/24), [Deutsche Telekom](https://ipinfo.io/ips/91.12.19.0/24) et [Telefónica](https://ipinfo.io/ips/81.33.80.0/24). La couverture résidentielle européenne reste partielle : un opérateur non reconnu reste `unknown` et accessible sur 8888. Pour un ASN inconnu des règles, un PTR cloud connu est aussi confirmé par résolution directe avant de classer l’IP.
+La classification s’effectue uniquement sur l’IP de sortie validée, en arrière-plan avec un seul worker. [RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info) fournit le préfixe et l’ASN ; AS Overview fournit le nom de l’opérateur. Les résultats ASN sont réutilisés par CIDR. Les ASN d’hébergement connus suffisent pour le mode cloud ; les ASN d’accès sont croisés avec des motifs reverse DNS (Orange/Sosh, Free, SFR/RED, Numericable, Bouygues/B&You). Des règles complémentaires ASN + PTR couvrent notamment [BT](https://ipinfo.io/86.189.131.10), [Virgin Media](https://ipinfo.io/ips/82.7.149.0/24), [Deutsche Telekom](https://ipinfo.io/ips/91.12.19.0/24) et [Telefónica](https://ipinfo.io/ips/81.33.80.0/24). La couverture résidentielle européenne reste partielle : un opérateur non reconnu reste `unknown` et accessible sur 8888. Pour un ASN inconnu des règles, un PTR cloud connu est aussi confirmé par résolution directe avant de classer l’IP.
 
 **Fichiers et réglages :**
 
-- `/opt/gateway/classification.json` : ASN et regex modifiables, initialisés à l’installation. Redémarre le service après modification ; les classifications précédentes sont alors recalculées si les règles ont changé. En EU, les règles complémentaires intégrées sont fusionnées avec les règles locales, qui priment par ASN (une liste vide permet de désactiver une règle complémentaire).
+- `/opt/gateway/classification.json` : ASN et regex modifiables, initialisés à l’installation. Redémarre le service après modification ; les classifications précédentes sont alors recalculées si les règles ont changé. Les règles complémentaires intégrées sont fusionnées avec les règles locales, qui priment par ASN (une liste vide permet de désactiver une règle complémentaire). Le changement FR/EU ne réinitialise pas le cache : les anciennes classifications compatibles sont conservées.
 - `/var/lib/proxy-gateway-fr/asn-cache.csv` : préfixe, ASN, opérateur et expiration.
 - `/var/lib/proxy-gateway-fr/ip-cache.csv` : IP, ASN, opérateur, PTR, type, expiration et signature des règles.
 
@@ -166,6 +166,7 @@ scrape_configs:
 | `gateway_pool_relays_by_type` / `gateway_pool_exit_ips_by_type` | Relais et IP distinctes par `type` |
 | `gateway_pool_available_relays_by_mode` / `gateway_tunnels_active_by_mode` | Relais éligibles et tunnels par `mode` |
 | `gateway_connect_requests_by_mode_total` / `gateway_connect_duration_by_mode_seconds` | Résultats et latence par mode |
+| `gateway_classification_pending_ips` | IP validées sans classification en cache (en attente si le worker est actif) |
 | `gateway_classification_total` / `gateway_relay_selections_by_mode_total` | Classifications et sélections cumulées |
 | `gateway_pool_available_relays` / `gateway_pool_exit_ips` | Relais utilisables et IP de sortie distinctes |
 | `gateway_connect_requests_total{status="200"}` / `status="502"` | Connexions réussies et échecs de routage |
@@ -199,6 +200,7 @@ Les exemples supposent une seule passerelle scrutée sur son port principal. Si 
 | Relais validés par pays | `sum by (country) (gateway_pool_relays_by_country)` | Bar gauge / `{{country}}` |
 | IP distinctes validées par pays | `sum by (country) (gateway_pool_exit_ips_by_country)` | Geomap / `{{country}}` |
 | Tunnels ouverts par mode | `sum by (mode) (gateway_tunnels_active_by_mode)` | Time series / `{{mode}}` |
+| IP en attente de classification | `gateway_classification_pending_ips` | Stat |
 | Bannissements actifs | `gateway_bans_active` | Stat |
 
 Les métriques `*_by_type` et `*_by_country` comptent le pool validé (avant exclusion des relais bannis ou écartés du routage). Les modes spécialisés sont inclus dans `all` : ne pas additionner leurs valeurs pour calculer le total.

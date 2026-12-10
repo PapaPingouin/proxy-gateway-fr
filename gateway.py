@@ -710,11 +710,13 @@ RIPE_DAILY_LIMIT = 900
 
 
 class CsvCache:
-    def __init__(self, path, columns, log, signature=None):
+    def __init__(self, path, columns, log, signature=None, legacy_signature=None, changed_asns=()):
         self.path = path
         self.columns = columns
         self.log = log
         self.signature = signature
+        self.legacy_signature = legacy_signature
+        self.changed_asns = set(changed_asns)
         self.entries = OrderedDict()
         try:
             with path.open(encoding="utf-8", newline="") as stream:
@@ -731,7 +733,11 @@ class CsvCache:
     def remember(self, row):
         row = {name: row[name] for name in self.columns}
         if self.signature is not None and row["rules"] != self.signature:
-            return
+            # Seules les anciennes règles exactement identiques hors ajout ASN
+            # sont migrables ; les modifications de configuration restent invalidantes.
+            if row["rules"] != self.legacy_signature or row["asn"] in self.changed_asns:
+                return
+            row["rules"] = self.signature
         key = row[self.columns[0]]
         if self.columns[0] == "ip":
             key = str(ipaddress.ip_address(key))
@@ -815,8 +821,10 @@ class Classifier:
         if CLASSIFICATION_FILE.is_file():
             with CLASSIFICATION_FILE.open(encoding="utf-8") as stream:
                 self.rules = json.load(stream)
-        if REGION == "EU":
-            self.rules = {**self.rules, "access_ptr": {**EU_ACCESS_PTR, **self.rules["access_ptr"]}}
+        # Classification indépendante de la région : c'est la même IP de sortie.
+        legacy_signature = hashlib.sha256(json.dumps(self.rules, sort_keys=True).encode()).hexdigest()[:16]
+        changed_asns = EU_ACCESS_PTR.keys() - self.rules["access_ptr"].keys()
+        self.rules = {**self.rules, "access_ptr": {**EU_ACCESS_PTR, **self.rules["access_ptr"]}}
         self.cloud_asns = {str(asn) for asn in self.rules["cloud_asns"]}
         self.access_ptr = {str(asn): [re.compile(pattern, re.I) for pattern in patterns]
                            for asn, patterns in self.rules["access_ptr"].items()}
@@ -824,7 +832,7 @@ class Classifier:
         self.signature = hashlib.sha256(json.dumps(self.rules, sort_keys=True).encode()).hexdigest()[:16]
         self.ips = CsvCache(CACHE_DIR / "ip-cache.csv",
                             ("ip", "asn", "operator", "ptr", "type", "expires", "rules"),
-                            log, self.signature)
+                            log, self.signature, legacy_signature, changed_asns)
         self.asns = CsvCache(CACHE_DIR / "asn-cache.csv",
                              ("prefix", "asn", "operator", "expires"), log)
         self.day = None
@@ -914,7 +922,11 @@ class Classifier:
                 await asyncio.sleep(10)
                 continue
             # Un seul worker ; aucune requête réseau sur le chemin CONNECT.
-            for ip in sorted(pending):
+            # Sur un pool étendu, traite d'abord les IP françaises restantes,
+            # puis toutes les autres IP du lot ; aucune nouvelle requête ajoutée.
+            french = {ip for relay, ip in gateway.live.items()
+                      if gateway.relay_countries.get(relay) == "FR"}
+            for ip in sorted(pending, key=lambda address: (address not in french, address)):
                 if ip in gateway.live.values():
                     await self.resolve(ip)
                 await asyncio.sleep(0.25)
@@ -1037,6 +1049,8 @@ class Gateway:
         ):
             family(name, "gauge", help_text, [(f'{{type="{kind}"}}', count(kind))
                    for kind in ("residential", "cloud", "unknown")])
+        gauge("classification_pending_ips", "Distinct validated exit IP addresses awaiting classification.",
+              sum(not self.classifier.info(ip) for ip in set(self.live.values())))
         family("classification_total", "counter", "Completed exit IP classifications.",
                [(f'{{type="{kind}"}}', self.classifier.totals[kind])
                 for kind in ("residential", "cloud", "unknown")])
@@ -1275,7 +1289,11 @@ class Gateway:
             self.probe_cursor = offset + MAX_NEW_PROBES_PER_SCAN
         else:
             self.probe_cursor = 0
-        candidates = dict.fromkeys([*self.live, *new[:MAX_NEW_PROBES_PER_SCAN]])
+        # Réserve une fraction des sondes aux adresses déjà reconnues résidentielles.
+        # Le test HTTPS demeure obligatoire : l'adresse du relais n'est qu'un indice.
+        preferred = [relay for relay in new if self.classifier.kind(relay.host) == "residential"]
+        prioritized = list(dict.fromkeys([*preferred[:MAX_NEW_PROBES_PER_SCAN // 4], *new]))
+        candidates = dict.fromkeys([*self.live, *prioritized[:MAX_NEW_PROBES_PER_SCAN]])
         self.state = "tests"
         self.total = len(candidates)
         self.retested = 0
