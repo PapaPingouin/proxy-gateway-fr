@@ -41,7 +41,10 @@ case "${ID:-}" in
     alpine)
         [ -d /run/openrc ] && command -v rc-service >/dev/null 2>&1 ||
             fail "Un système Alpine démarré avec OpenRC est requis."
-        apk add --no-cache python3 ca-certificates wget </dev/null
+        if ! /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null ||
+           ! command -v wget >/dev/null 2>&1 || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+            apk add --no-cache python3 ca-certificates wget </dev/null
+        fi
         unit=gateway.openrc
         destination=/etc/init.d/gateway
         mode=755
@@ -49,8 +52,11 @@ case "${ID:-}" in
     debian)
         [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 ||
             fail "Un système Debian démarré avec systemd est requis."
-        apt-get update </dev/null
-        DEBIAN_FRONTEND=noninteractive apt-get install -y python3 ca-certificates wget </dev/null
+        if ! /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null ||
+           ! command -v wget >/dev/null 2>&1 || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
+            apt-get update </dev/null
+            DEBIAN_FRONTEND=noninteractive apt-get install -y python3 ca-certificates wget </dev/null
+        fi
         unit=gateway.service
         destination=/etc/systemd/system/gateway.service
         mode=644
@@ -75,6 +81,13 @@ previous_residential=$(config_value GATEWAY_RESIDENTIAL_PORT)
 previous_cloud=$(config_value GATEWAY_CLOUD_PORT)
 previous_sources=$(config_value GATEWAY_SOURCES)
 previous_region=$(config_value GATEWAY_REGION)
+previous_cache_dir=$(config_value GATEWAY_CACHE_DIR)
+cache_dir=${previous_cache_dir:-/var/lib/proxy-gateway-fr}
+case "$cache_dir" in
+    /|*[!A-Za-z0-9_./-]*) fail "Répertoire de cache invalide." ;;
+    /*) ;;
+    *) fail "Le répertoire de cache doit être absolu." ;;
+esac
 saved_sources=no
 if [ -f "$config" ] && grep -q '^GATEWAY_SOURCES=' "$config"; then
     saved_sources=yes
@@ -196,6 +209,24 @@ while IFS='|' read -r key label default; do
     fi
 done < "$stage/sources"
 
+reset_cache=no
+case "${GATEWAY_RESET_CACHE:-0}" in
+    1) reset_cache=yes ;;
+    0) ;;
+    *) fail "GATEWAY_RESET_CACHE doit valoir 0 ou 1." ;;
+esac
+if [ "$reset_cache" = no ] && [ -f "$config" ]; then
+    while :; do
+        prompt "Vider les caches (ASN, IP et relais connus) et repartir de zéro ? [o/N] : "
+        case "$answer" in
+            "") break ;;
+            o|O|oui|OUI|y|Y|yes|YES) reset_cache=yes; break ;;
+            n|N|non|NON|no|NO) break ;;
+            *) printf 'Réponds o ou n.\n' >&3 ;;
+        esac
+    done
+fi
+
 if ! id gateway >/dev/null 2>&1; then
     case "$ID" in
         alpine) adduser -S -D -H -s /sbin/nologin gateway </dev/null ;;
@@ -232,13 +263,18 @@ for port in ports:
 PY
 
 umask 077
-printf 'GATEWAY_HOST=%s\nGATEWAY_PORT=%s\nGATEWAY_RESIDENTIAL_PORT=%s\nGATEWAY_CLOUD_PORT=%s\nGATEWAY_ADMIN_TOKEN=%s\nGATEWAY_CACHE_DIR=/var/lib/proxy-gateway-fr\n' "$host" "$port" "$residential" "$cloud" "$token" > "$stage/gateway.env"
+printf 'GATEWAY_HOST=%s\nGATEWAY_PORT=%s\nGATEWAY_RESIDENTIAL_PORT=%s\nGATEWAY_CLOUD_PORT=%s\nGATEWAY_ADMIN_TOKEN=%s\nGATEWAY_CACHE_DIR=%s\n' "$host" "$port" "$residential" "$cloud" "$token" "$cache_dir" > "$stage/gateway.env"
 printf 'GATEWAY_SOURCES=%s\nGATEWAY_REGION=%s\n' "$sources" "$region" >> "$stage/gateway.env"
 if [ -f "$config" ]; then
     awk '!/^(GATEWAY_HOST|GATEWAY_PORT|GATEWAY_RESIDENTIAL_PORT|GATEWAY_CLOUD_PORT|GATEWAY_ADMIN_TOKEN|GATEWAY_CACHE_DIR|GATEWAY_SOURCES|GATEWAY_REGION)=/' "$config" >> "$stage/gateway.env"
 fi
 install -d -m 755 /opt/gateway
-install -d -m 700 -o gateway /var/lib/proxy-gateway-fr
+# Ne modifie pas le propriétaire d'un répertoire personnalisé déjà existant.
+if [ "$cache_dir" = /var/lib/proxy-gateway-fr ] || [ ! -d "$cache_dir" ]; then
+    install -d -m 700 -o gateway "$cache_dir"
+fi
+changed=no
+unit_changed=no
 if [ ! -f /opt/gateway/classification.json ]; then
     /usr/bin/python3 - "$stage/gateway.py" <<'PY' > "$stage/classification.json"
 import json
@@ -247,32 +283,64 @@ import sys
 print(json.dumps(runpy.run_path(sys.argv[1])["DEFAULT_CLASSIFICATION"], indent=2, ensure_ascii=False))
 PY
     install -m 644 "$stage/classification.json" /opt/gateway/classification.json
+    changed=yes
 fi
-# Déplace chaque fichier depuis le même système de fichiers que sa destination.
-install -m 644 "$stage/gateway.py" "$program.new"
-mv -f "$program.new" "$program"
-install -m "$mode" "$stage/$unit" "$destination.new"
-mv -f "$destination.new" "$destination"
-install -m 600 "$stage/gateway.env" "$config.new"
-mv -f "$config.new" "$config"
-# Laisse les fichiers du service lisibles par son compte non privilégié.
+# Compare les fichiers préparés sans arrêter le service.
+replace_if_changed() {
+    if ! cmp -s "$1" "$2"; then
+        install -m "$3" "$1" "$2.new"
+        mv -f "$2.new" "$2"
+        changed=yes
+    else
+        chmod "$3" "$2"
+    fi
+}
+if ! cmp -s "$stage/$unit" "$destination"; then
+    unit_changed=yes
+fi
+replace_if_changed "$stage/gateway.py" "$program" 644
+replace_if_changed "$stage/$unit" "$destination" "$mode"
+replace_if_changed "$stage/gateway.env" "$config" 600
 umask 022
 
 case "$ID" in
-    alpine)
-        rc-update add gateway default
-        if status >/dev/null 2>&1; then
-            rc-service gateway restart
-        else
-            rc-service gateway start
-        fi
-        ;;
+    alpine) rc-update add gateway default ;;
     debian)
-        systemctl daemon-reload
+        if [ "$unit_changed" = yes ]; then systemctl daemon-reload; fi
         systemctl enable gateway.service
-        systemctl restart gateway.service
         ;;
 esac
+
+# Le reset explicite intervient seulement après la préparation des fichiers,
+# service arrêté : aucun worker ne peut réécrire un cache pendant la purge.
+if [ "$reset_cache" = yes ]; then
+    if status >/dev/null 2>&1; then
+        case "$ID" in
+            alpine) rc-service gateway stop ;;
+            debian) systemctl stop gateway.service ;;
+        esac
+    fi
+    rm -f "$cache_dir/ip-cache.csv" "$cache_dir/ip-cache.tmp" \
+          "$cache_dir/asn-cache.csv" "$cache_dir/asn-cache.tmp" \
+          "$cache_dir/relay-cache.csv" "$cache_dir/relay-cache.tmp"
+    printf 'Caches effacés : nouveau scan complet.\n'
+    changed=yes
+fi
+if status >/dev/null 2>&1; then
+    if [ "$changed" = yes ]; then
+        case "$ID" in
+            alpine) rc-service gateway restart ;;
+            debian) systemctl restart gateway.service ;;
+        esac
+    else
+        printf 'Aucun changement : service conservé, connexions intactes.\n'
+    fi
+else
+    case "$ID" in
+        alpine) rc-service gateway start ;;
+        debian) systemctl start gateway.service ;;
+    esac
+fi
 
 /usr/bin/python3 - "$config" <<'PY'
 import json

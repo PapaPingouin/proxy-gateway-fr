@@ -66,6 +66,7 @@ MAX_CLIENTS = int(os.getenv("GATEWAY_MAX_CLIENTS", "256"))
 METRICS_RESERVED_CLIENTS = 4
 TUNNEL_IDLE_TIMEOUT = float(os.getenv("GATEWAY_IDLE_TIMEOUT", "300"))
 MAX_POOL_RELAYS = 512
+RELAY_CACHE_TTL = 86400
 CONNECT_BUDGET = float(os.getenv("GATEWAY_CONNECT_BUDGET", "3.0"))
 STICKY_HEAD_START = 0.75
 BACKUP_DELAY = 0.25
@@ -1218,6 +1219,76 @@ class Gateway:
             dataset = "CSV local" if release is None else f"DB-IP Lite {release} (db-ip.com)"
             self.console.log(f"[GEOIP] {dataset}, {self.geoip.count} plages {REGION}")
 
+    def save_relay_cache(self):
+        # Petit instantané de candidats à retester, jamais un pool de confiance.
+        path = CACHE_DIR / "relay-cache.csv"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            expires = int(time.time() + RELAY_CACHE_TTL)
+            sources = ",".join(sorted(ENABLED_SOURCES))
+            def priority(relay):
+                return (self.classifier.kind(self.live[relay]) == "unknown",
+                        self.latencies.get(relay, float("inf")))
+            with temporary.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(("relay", "country", "expires", "sources"))
+                for relay in sorted(self.live, key=priority)[:MAX_POOL_RELAYS]:
+                    country = self.relay_countries.get(relay)
+                    if country in ALLOWED_COUNTRIES:
+                        writer.writerow((str(relay), country, expires, sources))
+            temporary.replace(path)
+        except OSError as error:
+            self.console.log(f"[CACHE] Écriture des relais : {error}")
+
+    async def restore_pool(self):
+        if not ENABLED_SOURCES:
+            return set()
+        candidates = {}
+        sources = ",".join(sorted(ENABLED_SOURCES))
+        try:
+            with (CACHE_DIR / "relay-cache.csv").open(encoding="utf-8", newline="") as stream:
+                for index, row in enumerate(csv.DictReader(stream)):
+                    if index >= MAX_POOL_RELAYS:
+                        break
+                    try:
+                        if (row["country"] not in ALLOWED_COUNTRIES or row["sources"] != sources
+                                or not time.time() < float(row["expires"]) <= time.time() + RELAY_CACHE_TTL):
+                            continue
+                        candidates[parse_admin_relay(row["relay"])] = None
+                    except (TypeError, ValueError, KeyError):
+                        continue
+        except FileNotFoundError:
+            return set()
+        except (OSError, csv.Error, UnicodeError) as error:
+            self.console.log(f"[CACHE] Lecture des relais : {error}")
+            return set()
+        if not candidates:
+            return set()
+        self.console.log(f"[CACHE] Revalidation de {len(candidates)} anciens relais en parallèle des sources")
+        restored = set()
+        slots = asyncio.Semaphore(PROBE_CONCURRENCY)
+
+        async def check(relay):
+            async with slots:
+                ip, outcome, duration, country = await probe_relay(
+                    relay, self.tls_context, self.geoip, self.fallback_probe_totals
+                )
+            self.record_probe(ip, outcome)
+            if ip and country in ALLOWED_COUNTRIES:
+                self.live[relay] = ip
+                self.relay_countries[relay] = country
+                self.observe_latency(relay, duration)
+                restored.add(relay)
+
+        await asyncio.gather(*(check(relay) for relay in candidates))
+        self.console.log(f"[CACHE] {len(restored)}/{len(candidates)} relais remis en service")
+        return restored
+
+    def record_probe(self, ip, outcome):
+        self.probe_totals["ok" if ip else ("outside_fr" if REGION == "FR" else "outside_region")
+                          if outcome == OUTSIDE_REGION else "failed"] += 1
+
     async def refresh(self):
         started = time.monotonic()
         self.cycle += 1
@@ -1265,8 +1336,11 @@ class Gateway:
                 for name, url, protocol in BROAD_SOURCES
             ))
 
-        broad, *batches = await asyncio.gather(
-            download_broad(), *(download(name, fetch_source, name, url) for name, url in SOURCES)
+        async def warmup():
+            return await self.restore_pool() if self.cycle == 1 else set()
+
+        restored, broad, *batches = await asyncio.gather(
+            warmup(), download_broad(), *(download(name, fetch_source, name, url) for name, url in SOURCES)
         )
         known = set(self.live)
         feeds = [*batches, *broad]
@@ -1295,9 +1369,10 @@ class Gateway:
         prioritized = list(dict.fromkeys([*preferred[:MAX_NEW_PROBES_PER_SCAN // 4], *new]))
         candidates = dict.fromkeys([*self.live, *prioritized[:MAX_NEW_PROBES_PER_SCAN]])
         self.state = "tests"
-        self.total = len(candidates)
+        probes = [relay for relay in candidates if relay not in restored]
+        self.total = len(probes)
         self.retested = 0
-        self.retest_total = len(known)
+        self.retest_total = len(known - restored)
         self.results.clear()
         self.console.log(f"[SCAN {self.cycle}] {self.total} candidats uniques, {self.retest_total} à retester")
         self.console.log(f"[SCAN {self.cycle}] {self.scan_cooldown_skipped} en pause après échec, "
@@ -1310,8 +1385,7 @@ class Gateway:
                     relay, self.tls_context, self.geoip, self.fallback_probe_totals
                 )
             self.results[outcome] += 1
-            self.probe_totals["ok" if ip else ("outside_fr" if REGION == "FR" else "outside_region")
-                              if outcome == OUTSIDE_REGION else "failed"] += 1
+            self.record_probe(ip, outcome)
             self.retested += relay in known
             if ip:
                 self.failed_probes.pop(relay, None)
@@ -1333,7 +1407,7 @@ class Gateway:
                     route.expires = 0
                     route.routing_revision += 1
 
-        await asyncio.gather(*(check(relay) for relay in candidates))
+        await asyncio.gather(*(check(relay) for relay in probes))
         healthy = {relay: self.live[relay] for relay in candidates if relay in self.live}
         if len(healthy) > MAX_POOL_RELAYS:
             current_relays = {route.current[0] for route in self.routes.values() if route.current}
@@ -1348,6 +1422,7 @@ class Gateway:
         self.live = healthy
         self.relay_countries = {relay: country for relay, country in self.relay_countries.items() if relay in self.live}
         self.latencies = {relay: duration for relay, duration in self.latencies.items() if relay in self.live}
+        self.save_relay_cache()
         live_ips = set(self.live.values())
         for route in self.routes.values():
             route.last_used = {ip: timestamp for ip, timestamp in route.last_used.items() if ip in live_ips}
