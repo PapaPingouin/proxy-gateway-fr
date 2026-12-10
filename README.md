@@ -34,11 +34,11 @@ La configuration et le jeton sont dans `/etc/proxy-gateway-fr.env`, lisible par 
 
 Une seule passerelle entretient un pool commun. Chaque port dispose de son propre relais actif, de son affinité de 10 minutes et de sa rotation.
 
-| Port par défaut | Mode | IP admissibles |
-|---:|---|---|
-| 8887 | `residential` | IP d’accès résidentiel présumé |
-| 8888 | `all` | Toutes les IP françaises validées, y compris `unknown` |
-| 8889 | `cloud` | IP cloud / datacenter présumées |
+| Type de relais | 8887 Résidentiel | 8888 Tous | 8889 Cloud |
+|---|:---:|:---:|:---:|
+| `residential` | ✅ | ✅ | ❌ |
+| `cloud` | ❌ | ✅ | ✅ |
+| `unknown` | ❌ | ✅ | ❌ |
 
 Une IP provisoirement non classée reste utilisable sur le port `all`. Un port spécialisé renvoie `502` lorsqu’aucun relais du type demandé ne répond. La classification est indicative : un ASN ou un nom DNS ne prouve pas la nature exacte de l’abonnement.
 
