@@ -182,6 +182,9 @@ scrape_configs:
 
 | Métrique | Information |
 |---|---|
+| `gateway_process_cpu_seconds_total` | Temps CPU utilisateur + système du processus (compteur en secondes) |
+| `gateway_process_resident_memory_bytes` | RAM résidente actuelle (RSS, octets) |
+| `gateway_process_peak_resident_memory_bytes` | Pic de RAM résidente depuis le démarrage (octets) |
 | `gateway_region_info` | Profil géographique actif |
 | `gateway_pool_relays_by_country` / `gateway_pool_exit_ips_by_country` | Relais et IP distinctes par code pays ISO (`country`) |
 | `gateway_tunnels_active` | Tunnels HTTPS ouverts |

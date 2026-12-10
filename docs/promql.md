@@ -44,6 +44,16 @@ Les preuves `asn_ptr` et `asn_access` distinguent les IP résidentielles selon u
 
 Un test initial ou un retest compte pour une sonde : le cumul ne représente pas un nombre de proxys uniques. `increase()` tient compte des remises à zéro des compteurs et extrapole les valeurs sur la période.
 
+**Ressources de la gateway (CPU et RAM)**
+
+| Indicateur | PromQL | Unité Grafana |
+|---|---|---|
+| CPU du processus (1 min) | `100 * rate(gateway_process_cpu_seconds_total[1m])` | Pourcentage (0–100) |
+| RAM résidente actuelle (RSS) | `gateway_process_resident_memory_bytes` | Bytes (IEC) |
+| Pic de RAM résidente depuis le démarrage | `gateway_process_peak_resident_memory_bytes` | Bytes (IEC) |
+
+Le CPU est exprimé en pourcentage d'un cœur (100 % = un cœur pleinement occupé ; peut dépasser 100 % avec plusieurs threads). Les métriques mesurent le processus Python de la gateway, non l'ensemble du LXC. Sur Alpine et Debian, la mémoire RSS et son pic viennent de `/proc/self/status` ; elles sont omises si ce fichier est inaccessible.
+
 **Trafic, performance et erreurs**
 
 | Indicateur | PromQL | Unité Grafana |

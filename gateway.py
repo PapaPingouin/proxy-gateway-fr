@@ -1081,6 +1081,22 @@ class Gateway:
 
         available = {relay: ip for relay, ip in self.live.items() if self.route_allowed(relay, ip)}
         gauge("uptime_seconds", "Time since process start.", time.monotonic() - self.started_at)
+        gauge("process_cpu_seconds_total", "Total user and system CPU seconds consumed by the gateway process.",
+              time.process_time(), "counter")
+        # Linux (Alpine/Debian) : mémoire réellement résidente, non virtuelle.
+        # Un /proc inaccessible ne doit jamais empêcher le scrape.
+        try:
+            with open("/proc/self/status", encoding="ascii") as status:
+                for line in status:
+                    field, _, value = line.partition(":")
+                    if field == "VmRSS":
+                        gauge("process_resident_memory_bytes", "Current resident memory of the gateway process.",
+                              int(value.split()[0]) * 1024)
+                    elif field == "VmHWM":
+                        gauge("process_peak_resident_memory_bytes", "Peak resident memory of the gateway process.",
+                              int(value.split()[0]) * 1024)
+        except (OSError, ValueError, IndexError, UnicodeError):
+            pass
         gauge("clients_active", "Open client connections including this scrape.", self.active_clients)
         gauge("client_limit", "Configured regular client connection limit.", MAX_CLIENTS)
         gauge("clients_rejected_total", "Connections rejected by the client limit.",
