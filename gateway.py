@@ -18,12 +18,14 @@ import struct
 import sys
 import time
 import urllib.request
+from urllib.error import HTTPError
 from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from http import HTTPStatus
+from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -65,8 +67,45 @@ CLIENT_TIMEOUT = 5
 MAX_ATTEMPTS = 4
 MAX_PER_SOURCE = 512
 PROBE_CONCURRENCY = 48
+SOURCE_CONCURRENCY = 3
+FAILED_PROBE_TTL = 600
+FOREIGN_PROBE_TTL = 1800
+MAX_FAILED_PROBES = 16384
+MAX_NEW_PROBES_PER_SCAN = 768
 SOURCE_LIMIT = 8 * 1024 * 1024
 TRACE_HOST = "www.cloudflare.com"
+SOURCE_PROVIDERS = {
+    "proxyscrape": ("ProxyScrape", True, 120),
+    "proxifly": ("Proxifly", True, 120),
+    "mrmarble": ("MrMarble", True, 120),
+    "monosans": ("monosans", True, 120),
+    "proxmint": ("Proxmint", True, 120),
+    "thespeedx": ("TheSpeedX", True, 120),
+    "hproxy": ("HProxy", True, 300),
+    "litport": ("Litport", True, 300),
+    "proxio": ("Proxio", True, 1200),
+    "dahono": ("Dahono", True, 600),
+    "hideip": ("HideIP", False, 600),
+    "gproxy": ("GProxy", False, 1800),
+}
+
+
+def enabled_sources():
+    configured = os.getenv("GATEWAY_SOURCES")
+    if configured is None:
+        return {key for key, (_, default, _) in SOURCE_PROVIDERS.items() if default}
+    selected = {name.strip().lower() for name in configured.split(",") if name.strip()}
+    unknown = selected - SOURCE_PROVIDERS.keys()
+    if unknown:
+        raise SystemExit("Sources inconnues : " + ", ".join(sorted(unknown)))
+    return selected
+
+
+def source_provider(name):
+    return name.split()[0].lower()
+
+
+ENABLED_SOURCES = enabled_sources()
 SOURCES = (
     ("ProxyScrape", "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/countries/fr/data.txt"),
     ("Proxifly", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/FR/data.txt"),
@@ -74,12 +113,22 @@ SOURCES = (
     ("monosans", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"),
     # Données Proxmint, CC BY 4.0, https://proxmint.com/free-proxies
     ("Proxmint", "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.json"),
+    ("HProxy", "https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/live.json"),
+    ("Litport", "https://raw.githubusercontent.com/litportnet/free-proxy-list/live/proxies/countries/fr/all.json"),
+    # Données Proxio, CC BY 4.0, https://proxio.io
+    ("Proxio", "https://raw.githubusercontent.com/proxio-io/proxy-list/main/all.json"),
+    ("Dahono", "https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/proxies/proxies.json"),
+    ("GProxy", "https://raw.githubusercontent.com/gproxynet/free-proxy-list/main/proxies.json"),
+    *((f"HideIP {protocol}", f"https://raw.githubusercontent.com/zloi-user/hideip.me/main/{protocol}.txt")
+      for protocol in ("http", "https", "socks4", "socks5", "connect")),
 )
+SOURCES = tuple(feed for feed in SOURCES if source_provider(feed[0]) in ENABLED_SOURCES)
 BROAD_SOURCES = tuple(
     (f"TheSpeedX {protocol}",
      f"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/{protocol}.txt",
      protocol)
     for protocol in ("http", "socks4", "socks5")
+    if "thespeedx" in ENABLED_SOURCES
 )
 GEOIP_CSV = os.getenv("GATEWAY_GEOIP_CSV")
 PROTOCOLS = {"http", "https", "socks4", "socks5"}
@@ -226,7 +275,16 @@ def public_ip(value):
 
 
 def source_entries(name, payload):
-    if name in {"ProxyScrape", "Proxifly"}:
+    if name.startswith("HideIP "):
+        protocol = name.split()[1]
+        for line in payload.splitlines():
+            endpoint, separator, country = line.strip().rpartition(":")
+            if separator and country.strip().casefold() in ("fr", "france"):
+                match = AUTHORITY.fullmatch(endpoint.encode("ascii", errors="replace"))
+                if match:
+                    yield ("http" if protocol == "connect" else protocol,
+                           match[1].decode().strip("[]"), match[2].decode())
+    elif name in {"ProxyScrape", "Proxifly"}:
         for line in payload.splitlines():
             try:
                 endpoint = urlsplit(line.strip())
@@ -244,6 +302,8 @@ def source_entries(name, payload):
                 yield row["scheme"], row["ip"], row["port"]
     else:
         rows = json.loads(payload)
+        if name == "Proxio" and isinstance(rows, dict):
+            rows = rows.get("proxies")
         if not isinstance(rows, list):
             raise ValueError("Liste JSON attendue")
         for row in rows:
@@ -255,13 +315,47 @@ def source_entries(name, payload):
                 if (isinstance(country, dict) and country.get("iso_code") == "FR"
                         and not row.get("username") and not row.get("password")):
                     yield row.get("protocol"), row.get("host"), row.get("port")
+            elif name in {"HProxy", "Proxio", "Dahono", "GProxy"}:
+                country = str(row.get("code") or row.get("country")).casefold()
+                if country not in ("fr", "france"):
+                    continue
+                host, port = row.get("ip"), row.get("port")
+                if host is None:
+                    endpoint = row.get("proxy")
+                    if not isinstance(endpoint, str):
+                        continue
+                    match = AUTHORITY.fullmatch(endpoint.encode("ascii", errors="replace"))
+                    if not match:
+                        continue
+                    host, port = match[1].decode().strip("[]"), match[2].decode()
+                protocols = row.get("protocols", [row.get("protocol")])
+                if not isinstance(protocols, list):
+                    continue
+                for protocol in protocols:
+                    if not isinstance(protocol, str):
+                        continue
+                    protocol = protocol.lower()
+                    if protocol.startswith("connect"):
+                        yield "http", host, port
+                    elif protocol == "https":
+                        # Ces flux peuvent désigner CONNECT ou TLS jusqu'au relais.
+                        # Les deux variantes restent soumises à nos tests HTTPS.
+                        yield "http", host, port
+                        yield "https", host, port
+                    else:
+                        yield protocol, host, port
             elif str(row.get("country")).upper() == "FR":
                 yield row.get("protocol"), row.get("ip"), row.get("port")
 
 
 def fetch_source(name, url):
-    with open_url(url) as response:
-        payload = response.read(SOURCE_LIMIT + 1)
+    try:
+        with open_url(url) as response:
+            payload = response.read(SOURCE_LIMIT + 1)
+    except HTTPError as error:
+        if name == "Litport" and error.code == 404:
+            return []
+        raise
     if len(payload) > SOURCE_LIMIT:
         raise ValueError("Liste trop volumineuse")
     candidates = {}
@@ -695,6 +789,13 @@ class Gateway:
         self.relay_duration = DurationHistogram()
         self.probe_totals = Counter()
         self.source_totals = Counter()
+        self.source_totals_by_provider = Counter()
+        self.source_cache = {}
+        self.source_candidates = {}
+        self.failed_probes = OrderedDict()
+        self.scan_cooldown_skipped = 0
+        self.scan_deferred = 0
+        self.probe_cursor = 0
         self.scan_completed_at = 0
         self.scan_duration = 0
         self.latencies = {}
@@ -803,6 +904,27 @@ class Gateway:
                 for result in ("ok", "outside_fr", "failed")])
         family("source_fetches_total", "counter", "Source downloads since startup.",
                [(f'{{result="{result}"}}', self.source_totals[result]) for result in ("ok", "failed", "skipped")])
+        providers = sorted(SOURCE_PROVIDERS.keys() | self.source_candidates.keys())
+        live_counts = {name: self.source_candidates.get(name, set()) & self.live.keys() for name in providers}
+        attribution = Counter(relay for relays in live_counts.values() for relay in relays)
+        for name, description, value in (
+            ("source_enabled", "Whether a provider is enabled.",
+             lambda source: int(source in ENABLED_SOURCES)),
+            ("source_candidates", "Distinct French candidates from the provider in the last scan.",
+             lambda source: len(self.source_candidates.get(source, ()))),
+            ("source_live_relays", "Current validated pool relays found in that provider.",
+             lambda source: len(live_counts[source])),
+            ("source_unique_live_relays", "Current pool relays found in this provider alone.",
+             lambda source: sum(attribution[relay] == 1 for relay in live_counts[source])),
+        ):
+            family(name, "gauge", description,
+                   [(f'{{source="{source}"}}', value(source)) for source in providers])
+        family("source_fetches_by_source_total", "counter", "Source downloads per provider and result.",
+               [(f'{{source="{source}",result="{result}"}}', self.source_totals_by_provider[source, result])
+                for source in providers for result in ("ok", "failed", "skipped")])
+        gauge("scan_cooldown_skipped", "Previously failed candidates skipped in the current or last scan.",
+              self.scan_cooldown_skipped)
+        gauge("scan_deferred", "New candidates deferred by the per-scan limit.", self.scan_deferred)
         family("traffic_bytes_total", "counter", "Tunnel bytes forwarded, by direction.",
                [(f'{{direction="{direction}"}}', self.traffic_bytes[direction])
                 for direction in ("upload", "download")])
@@ -913,17 +1035,28 @@ class Gateway:
         self.state = "sources"
         self.sources_done = 0
         self.console.log(f"[SCAN {self.cycle}] Recherche sur {self.source_count} flux")
+        download_slots = asyncio.Semaphore(SOURCE_CONCURRENCY)
 
         async def download(name, fetch, *args):
+            provider = source_provider(name)
+            interval = SOURCE_PROVIDERS.get(provider, (name, True, 0))[2]
             try:
-                relays = await asyncio.to_thread(fetch, *args)
+                cached = self.source_cache.get(name)
+                if cached and time.monotonic() < cached[0]:
+                    return name, cached[1]
+                async with download_slots:
+                    relays = await asyncio.to_thread(fetch, *args)
                 self.source_totals["ok"] += 1
+                self.source_totals_by_provider[provider, "ok"] += 1
+                self.source_cache[name] = (time.monotonic() + interval, relays)
                 self.console.log(f"[SOURCE] {name} +{len(relays)} candidats")
-                return relays
+                return name, relays
             except (OSError, ValueError, csv.Error) as error:
                 self.source_totals["failed"] += 1
+                self.source_totals_by_provider[provider, "failed"] += 1
+                self.source_cache[name] = (time.monotonic() + interval, [])
                 self.console.log(f"[SOURCE] {name} échec {error}")
-                return []
+                return name, []
             finally:
                 self.sources_done += 1
 
@@ -934,6 +1067,7 @@ class Gateway:
             if self.geoip is None:
                 self.sources_done += len(BROAD_SOURCES)
                 self.source_totals["skipped"] += len(BROAD_SOURCES)
+                self.source_totals_by_provider["thespeedx", "skipped"] += len(BROAD_SOURCES)
                 self.console.log(f"[GEOIP] {len(BROAD_SOURCES)} flux mondiaux ignorés sans base FR")
                 return []
             return await asyncio.gather(*(
@@ -945,15 +1079,35 @@ class Gateway:
             download_broad(), *(download(name, fetch_source, name, url) for name, url in SOURCES)
         )
         known = set(self.live)
+        feeds = [*batches, *broad]
+        self.source_candidates = {}
+        for name, batch in feeds:
+            self.source_candidates.setdefault(source_provider(name), set()).update(batch)
         candidates = dict.fromkeys(self.live)
-        for batch in [*batches, *broad]:
-            candidates.update(dict.fromkeys(batch))
+        # Entrelace les fournisseurs pour que chacun ait sa chance lors d'un gros scan.
+        for batch in zip_longest(*(batch for _, batch in feeds)):
+            candidates.update(dict.fromkeys(relay for relay in batch if relay is not None))
+        now = time.monotonic()
+        self.failed_probes = OrderedDict((relay, until) for relay, until in self.failed_probes.items()
+                                         if until > now)
+        new = [relay for relay in candidates if relay not in known and relay not in self.failed_probes]
+        self.scan_cooldown_skipped = sum(relay not in known and relay in self.failed_probes for relay in candidates)
+        self.scan_deferred = max(0, len(new) - MAX_NEW_PROBES_PER_SCAN)
+        if self.scan_deferred:
+            offset = self.probe_cursor % len(new)
+            new = new[offset:] + new[:offset]
+            self.probe_cursor = offset + MAX_NEW_PROBES_PER_SCAN
+        else:
+            self.probe_cursor = 0
+        candidates = dict.fromkeys([*self.live, *new[:MAX_NEW_PROBES_PER_SCAN]])
         self.state = "tests"
         self.total = len(candidates)
         self.retested = 0
         self.retest_total = len(known)
         self.results.clear()
         self.console.log(f"[SCAN {self.cycle}] {self.total} candidats uniques, {self.retest_total} à retester")
+        self.console.log(f"[SCAN {self.cycle}] {self.scan_cooldown_skipped} en pause après échec, "
+                         f"{self.scan_deferred} reportés")
         slots = asyncio.Semaphore(PROBE_CONCURRENCY)
 
         async def check(relay):
@@ -963,9 +1117,15 @@ class Gateway:
             self.probe_totals["ok" if ip else "outside_fr" if outcome == "hors FR" else "failed"] += 1
             self.retested += relay in known
             if ip:
+                self.failed_probes.pop(relay, None)
                 self.live[relay] = ip
                 self.observe_latency(relay, duration)
             else:
+                ttl = FOREIGN_PROBE_TTL if outcome == "hors FR" else FAILED_PROBE_TTL
+                self.failed_probes[relay] = time.monotonic() + ttl
+                self.failed_probes.move_to_end(relay)
+                if len(self.failed_probes) > MAX_FAILED_PROBES:
+                    self.failed_probes.popitem(last=False)
                 self.live.pop(relay, None)
                 self.latencies.pop(relay, None)
             for route in self.routes.values():

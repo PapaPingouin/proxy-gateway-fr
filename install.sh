@@ -73,6 +73,11 @@ previous_host=$(config_value GATEWAY_HOST)
 previous_port=$(config_value GATEWAY_PORT)
 previous_residential=$(config_value GATEWAY_RESIDENTIAL_PORT)
 previous_cloud=$(config_value GATEWAY_CLOUD_PORT)
+previous_sources=$(config_value GATEWAY_SOURCES)
+saved_sources=no
+if [ -f "$config" ] && grep -q '^GATEWAY_SOURCES=' "$config"; then
+    saved_sources=yes
+fi
 token=$(config_value GATEWAY_ADMIN_TOKEN)
 default_host=${previous_host:-0.0.0.0}
 default_port=${previous_port:-8888}
@@ -148,6 +153,41 @@ if [ "$ID" = alpine ]; then
     sh -n "$stage/$unit"
 fi
 
+# Le catalogue vient de la version téléchargée de la gateway.
+/usr/bin/python3 - "$stage/gateway.py" <<'PY' > "$stage/sources"
+import runpy
+import sys
+for key, (label, default, _) in runpy.run_path(sys.argv[1])["SOURCE_PROVIDERS"].items():
+    print(key, label, "yes" if default else "no", sep="|")
+PY
+sources=
+while IFS='|' read -r key label default; do
+    if [ "$saved_sources" = yes ]; then
+        case ",$previous_sources," in
+            *,"$key",*) default=yes ;;
+            *) default=no ;;
+        esac
+    fi
+    if [ "$default" = yes ]; then
+        choices="O/n"
+    else
+        choices="o/N"
+    fi
+    while :; do
+        prompt "Activer la source $label [$choices] : "
+        case "$answer" in
+            "") selected=$default ;;
+            o|O|oui|OUI|y|Y|yes|YES) selected=yes ;;
+            n|N|non|NON|no|NO) selected=no ;;
+            *) printf 'Réponds o ou n.\n' >&3; continue ;;
+        esac
+        break
+    done
+    if [ "$selected" = yes ]; then
+        sources=${sources:+$sources,}$key
+    fi
+done < "$stage/sources"
+
 if ! id gateway >/dev/null 2>&1; then
     case "$ID" in
         alpine) adduser -S -D -H -s /sbin/nologin gateway </dev/null ;;
@@ -185,8 +225,9 @@ PY
 
 umask 077
 printf 'GATEWAY_HOST=%s\nGATEWAY_PORT=%s\nGATEWAY_RESIDENTIAL_PORT=%s\nGATEWAY_CLOUD_PORT=%s\nGATEWAY_ADMIN_TOKEN=%s\nGATEWAY_CACHE_DIR=/var/lib/proxy-gateway-fr\n' "$host" "$port" "$residential" "$cloud" "$token" > "$stage/gateway.env"
+printf 'GATEWAY_SOURCES=%s\n' "$sources" >> "$stage/gateway.env"
 if [ -f "$config" ]; then
-    awk '!/^(GATEWAY_HOST|GATEWAY_PORT|GATEWAY_RESIDENTIAL_PORT|GATEWAY_CLOUD_PORT|GATEWAY_ADMIN_TOKEN|GATEWAY_CACHE_DIR)=/' "$config" >> "$stage/gateway.env"
+    awk '!/^(GATEWAY_HOST|GATEWAY_PORT|GATEWAY_RESIDENTIAL_PORT|GATEWAY_CLOUD_PORT|GATEWAY_ADMIN_TOKEN|GATEWAY_CACHE_DIR|GATEWAY_SOURCES)=/' "$config" >> "$stage/gateway.env"
 fi
 install -d -m 755 /opt/gateway
 install -d -m 700 -o gateway /var/lib/proxy-gateway-fr

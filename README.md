@@ -20,7 +20,7 @@ Sur Alpine vierge, utilise `sh` si Bash est absent. Si le téléchargement HTTPS
 wget -qO- https://raw.githubusercontent.com/PapaPingouin/proxy-gateway-fr/main/install.sh | sh
 ```
 
-L’installateur demande l’adresse d’écoute et les trois ports (par défaut **`0.0.0.0`** sur 8887, 8888 et 8889, ports 1024 à 65535), puis le jeton API. Entrée génère un jeton aléatoire sur une première installation. Il démarre le service **`gateway`**, l’active au démarrage et vérifie que l’API répond. OpenRC ou systemd relance le processus après une sortie inattendue. Relance la même commande pour mettre à jour le script et conserver les réglages proposés, ou saisis `random` à l’invite du jeton pour le remplacer.
+L’installateur demande l’adresse d’écoute et les trois ports (par défaut **`0.0.0.0`** sur 8887, 8888 et 8889, ports 1024 à 65535), puis le jeton API et les fournisseurs de listes de relais à activer. Entrée génère un jeton aléatoire sur une première installation. Il démarre le service **`gateway`**, l’active au démarrage et vérifie que l’API répond. OpenRC ou systemd relance le processus après une sortie inattendue. Relance la même commande pour mettre à jour le script et conserver les réglages proposés, ou saisis `random` à l’invite du jeton pour le remplacer.
 
 | Action | Alpine | Debian |
 |---|---|---|
@@ -29,6 +29,37 @@ L’installateur demande l’adresse d’écoute et les trois ports (par défaut
 | Logs | Syslog, tag `gateway` | `journalctl -u gateway -f` |
 
 La configuration et le jeton sont dans `/etc/proxy-gateway-fr.env`, lisible par root. Si le pare-feu du LXC filtre les connexions entrantes, autorise le port depuis les clients prévus. Le tunnel `CONNECT` est accessible sans jeton. L’API exige le jeton après installation. Garde le port sur un réseau de confiance et utilise un tunnel SSH pour administrer à distance depuis un réseau non fiable.
+
+## Sources de relais
+
+L’installateur propose l’activation de chaque fournisseur, une question à la fois. À la réinstallation, Entrée conserve le choix précédent ; les réponses `o` et `n` permettent de le modifier. Sans terminal interactif, les valeurs précédentes sont conservées (ou les valeurs par défaut lors d’une première installation).
+
+| Fournisseur | Identifiant | Par défaut | Flux utilisé | Fréquence minimale de récupération |
+|---|---|:---:|---|---:|
+| [ProxyScrape](https://github.com/ProxyScrape/free-proxy-list) | `proxyscrape` | ✅ | [FR TXT](https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/countries/fr/data.txt) | 2 min |
+| [Proxifly](https://github.com/proxifly/free-proxy-list) | `proxifly` | ✅ | [FR TXT](https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/FR/data.txt) | 2 min |
+| [MrMarble](https://github.com/MrMarble/proxy-list) | `mrmarble` | ✅ | [CSV](https://raw.githubusercontent.com/MrMarble/proxy-list/main/all.csv) | 2 min |
+| [monosans](https://github.com/monosans/proxy-list) | `monosans` | ✅ | [JSON](https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json) | 2 min |
+| [Proxmint](https://github.com/proxmint/free-proxy-list) | `proxmint` | ✅ | [JSON](https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.json) | 2 min |
+| [TheSpeedX](https://github.com/TheSpeedX/PROXY-List) | `thespeedx` | ✅ | [HTTP](https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt), [SOCKS4](https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks4.txt), [SOCKS5](https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt) | 2 min |
+| [HProxy](https://github.com/hproxy-com/free-proxy-list) | `hproxy` | ✅ | [JSON live](https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/live.json) | 5 min |
+| [Litport](https://github.com/litportnet/free-proxy-list) | `litport` | ✅ | [FR JSON](https://raw.githubusercontent.com/litportnet/free-proxy-list/live/proxies/countries/fr/all.json) | 5 min |
+| [Proxio](https://github.com/proxio-io/proxy-list) | `proxio` | ✅ | [JSON](https://raw.githubusercontent.com/proxio-io/proxy-list/main/all.json) | 20 min |
+| [Dahono](https://github.com/Dahono-com/free-proxy-list) | `dahono` | ✅ | [JSON](https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/proxies/proxies.json) | 10 min |
+| [HideIP](https://github.com/zloi-user/hideip.me) | `hideip` | Facultatif | [HTTP](https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt), [HTTPS](https://raw.githubusercontent.com/zloi-user/hideip.me/main/https.txt), [CONNECT](https://raw.githubusercontent.com/zloi-user/hideip.me/main/connect.txt), [SOCKS4](https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks4.txt), [SOCKS5](https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks5.txt) | 10 min |
+| [GProxy](https://github.com/gproxynet/free-proxy-list) | `gproxy` | Facultatif | [JSON](https://raw.githubusercontent.com/gproxynet/free-proxy-list/main/proxies.json) | 30 min |
+
+Les données de [Proxmint](https://proxmint.com/free-proxies) et de [Proxio](https://proxio.io) sont attribuées à leurs fournisseurs respectifs (CC BY 4.0).
+
+Tu peux aussi modifier directement `GATEWAY_SOURCES` dans `/etc/proxy-gateway-fr.env`, puis redémarrer le service. Exemple :
+
+```sh
+GATEWAY_SOURCES=proxyscrape,proxifly,hproxy,litport,hideip
+```
+
+Les résultats des fournisseurs sont gardés temporairement en mémoire entre deux récupérations. Les doublons sont éliminés et les candidats filtrés sur la France avant les sondes HTTPS. Trois téléchargements au maximum s’exécutent simultanément, et jusqu’à 768 nouveaux relais sont testés par scan, en plus des retests du pool. Les relais qui échouent sont mis en pause 10 minutes (30 minutes pour une IP hors France). L’API `refresh` déclenche un scan en respectant ces délais.
+
+Les listes peuvent contenir les mêmes relais. Pour évaluer l’apport réel d’une source, compare `gateway_source_candidates`, `gateway_source_live_relays` et `gateway_source_unique_live_relays`. Ce dernier compte les relais opérationnels présents dans une seule des listes connues de la passerelle.
 
 ## Modes de routage et classification
 
@@ -115,6 +146,10 @@ scrape_configs:
 | `gateway_traffic_bytes_total` | Volume montant et descendant |
 | `gateway_relay_selections_total` / `gateway_bans_active` | Changements de relais et bannissements actifs |
 | `gateway_probes_total` / `gateway_source_fetches_total` | Résultats cumulés des tests et récupérations |
+| `gateway_source_enabled` | Activation de chaque fournisseur |
+| `gateway_source_candidates` / `gateway_source_live_relays` / `gateway_source_unique_live_relays` | Candidats, relais opérationnels et apport exclusif par fournisseur |
+| `gateway_source_fetches_by_source_total` | Récupérations par fournisseur et résultat |
+| `gateway_scan_cooldown_skipped` / `gateway_scan_deferred` | Candidats en pause et reportés au scan suivant |
 | `gateway_scan_last_completed_timestamp_seconds` | Dernier scan terminé (timestamp Unix) |
 
 Deux exemples PromQL pour Grafana :
