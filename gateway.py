@@ -50,7 +50,7 @@ ADMIN_METHODS = {
     b"refresh": b"POST",
 }
 STICKY_TTL = 600
-CHECK_INTERVAL = 120
+CHECK_INTERVAL = int(os.getenv("GATEWAY_CHECK_INTERVAL", "600"))
 STATUS_INTERVAL = 10
 CONNECT_TIMEOUT = 4
 MAX_CLIENTS = int(os.getenv("GATEWAY_MAX_CLIENTS", "256"))
@@ -80,21 +80,21 @@ SOURCE_LIMIT = 8 * 1024 * 1024
 TRACE_HOST = "www.cloudflare.com"
 FALLBACK_TRACE_HOST = "api64.ipify.org"
 SOURCE_PROVIDERS = {
-    "proxyscrape": ("ProxyScrape", True, 120),
-    "proxifly": ("Proxifly", True, 120),
-    "mrmarble": ("MrMarble", True, 120),
-    "monosans": ("monosans", True, 120),
-    "proxmint": ("Proxmint", True, 120),
-    "thespeedx": ("TheSpeedX", True, 120),
-    "hproxy": ("HProxy", True, 300),
-    "litport": ("Litport", True, 300),
+    "proxyscrape": ("ProxyScrape", True, 600),
+    "proxifly": ("Proxifly", True, 600),
+    "mrmarble": ("MrMarble", True, 600),
+    "monosans": ("monosans", True, 600),
+    "proxmint": ("Proxmint", True, 600),
+    "thespeedx": ("TheSpeedX", True, 600),
+    "hproxy": ("HProxy", True, 600),
+    "litport": ("Litport", True, 600),
     "proxio": ("Proxio", True, 1200),
     "dahono": ("Dahono", True, 600),
     "hideip": ("HideIP", False, 600),
     "gproxy": ("GProxy", False, 1800),
     "proxyfree": ("Proxy-Free", True, 1800),
     "hproxy48h": ("HProxy 48h", False, 1800),
-    "komutan234": ("Komutan234", False, 300),
+    "komutan234": ("Komutan234", False, 600),
 }
 
 
@@ -1651,6 +1651,8 @@ async def handle_client(client_reader, client_writer, gateway, mode="all"):
 
 
 async def main():
+    if CHECK_INTERVAL <= 0:
+        raise SystemExit("GATEWAY_CHECK_INTERVAL doit être un nombre de secondes positif")
     if not math.isfinite(CONNECT_BUDGET) or CONNECT_BUDGET <= 0:
         raise SystemExit("GATEWAY_CONNECT_BUDGET doit être une durée positive en secondes")
     if MAX_CLIENTS < 1:
