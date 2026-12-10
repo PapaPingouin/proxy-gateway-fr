@@ -74,6 +74,7 @@ previous_port=$(config_value GATEWAY_PORT)
 previous_residential=$(config_value GATEWAY_RESIDENTIAL_PORT)
 previous_cloud=$(config_value GATEWAY_CLOUD_PORT)
 previous_sources=$(config_value GATEWAY_SOURCES)
+previous_region=$(config_value GATEWAY_REGION)
 saved_sources=no
 if [ -f "$config" ] && grep -q '^GATEWAY_SOURCES=' "$config"; then
     saved_sources=yes
@@ -94,6 +95,13 @@ prompt "Port résidentiel [$default_residential] (0 pour désactiver) : "
 residential=${answer:-$default_residential}
 prompt "Port cloud [$default_cloud] (0 pour désactiver) : "
 cloud=${answer:-$default_cloud}
+default_region=${previous_region:-FR}
+prompt "Région [$default_region] (FR/EU) : "
+region=$(printf '%s' "${answer:-$default_region}" | tr '[:lower:]' '[:upper:]')
+case "$region" in
+    FR|EU) ;;
+    *) fail "Région invalide : FR ou EU." ;;
+esac
 if [ "$interactive" = yes ]; then
     if [ -n "$token" ]; then
         token_prompt='Jeton API (Entrée pour garder le jeton actuel, « random » pour le remplacer) : '
@@ -225,9 +233,9 @@ PY
 
 umask 077
 printf 'GATEWAY_HOST=%s\nGATEWAY_PORT=%s\nGATEWAY_RESIDENTIAL_PORT=%s\nGATEWAY_CLOUD_PORT=%s\nGATEWAY_ADMIN_TOKEN=%s\nGATEWAY_CACHE_DIR=/var/lib/proxy-gateway-fr\n' "$host" "$port" "$residential" "$cloud" "$token" > "$stage/gateway.env"
-printf 'GATEWAY_SOURCES=%s\n' "$sources" >> "$stage/gateway.env"
+printf 'GATEWAY_SOURCES=%s\nGATEWAY_REGION=%s\n' "$sources" "$region" >> "$stage/gateway.env"
 if [ -f "$config" ]; then
-    awk '!/^(GATEWAY_HOST|GATEWAY_PORT|GATEWAY_RESIDENTIAL_PORT|GATEWAY_CLOUD_PORT|GATEWAY_ADMIN_TOKEN|GATEWAY_CACHE_DIR|GATEWAY_SOURCES)=/' "$config" >> "$stage/gateway.env"
+    awk '!/^(GATEWAY_HOST|GATEWAY_PORT|GATEWAY_RESIDENTIAL_PORT|GATEWAY_CLOUD_PORT|GATEWAY_ADMIN_TOKEN|GATEWAY_CACHE_DIR|GATEWAY_SOURCES|GATEWAY_REGION)=/' "$config" >> "$stage/gateway.env"
 fi
 install -d -m 755 /opt/gateway
 install -d -m 700 -o gateway /var/lib/proxy-gateway-fr
@@ -286,7 +294,8 @@ for mode, name in (("all", "GATEWAY_PORT"), ("residential", "GATEWAY_RESIDENTIAL
     for _ in range(10):
         try:
             with opener.open(request, timeout=1) as response:
-                if response.status == 200 and json.load(response)["mode"] == mode:
+                data = json.load(response)
+                if response.status == 200 and data["mode"] == mode and data["region"] == cfg["GATEWAY_REGION"]:
                     break
         except (OSError, ValueError, KeyError):
             pass
@@ -295,5 +304,5 @@ for mode, name in (("all", "GATEWAY_PORT"), ("residential", "GATEWAY_RESIDENTIAL
         raise SystemExit(f"Le service a été installé, mais le port {cfg[name]} ne répond pas. Vérifie les logs du service gateway.")
 PY
 
-printf 'Gateway démarrée sur %s : tous %s, résidentiel %s, cloud %s. Jeton API dans %s.\n' "$host" "$port" "$residential" "$cloud" "$config"
+printf 'Gateway démarrée sur %s : tous %s, résidentiel %s, cloud %s (région %s). Jeton API dans %s.\n' "$host" "$port" "$residential" "$cloud" "$region" "$config"
 }

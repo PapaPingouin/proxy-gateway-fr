@@ -29,6 +29,15 @@ from itertools import zip_longest
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+REGION_COUNTRIES = {
+    "FR": ("FR",),
+    "EU": ("FR", "BE", "NL", "LU", "DE", "CH", "IT", "ES", "GB", "DK", "NO", "MC", "AD"),
+}
+REGION = os.getenv("GATEWAY_REGION", "FR").strip().upper()
+if REGION not in REGION_COUNTRIES:
+    raise SystemExit("GATEWAY_REGION doit être FR ou EU")
+ALLOWED_COUNTRIES = REGION_COUNTRIES[REGION]
+OUTSIDE_REGION = "hors FR" if REGION == "FR" else "hors région"
 LISTEN_HOST = os.getenv("GATEWAY_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.getenv("GATEWAY_PORT", "8888"))
 LISTEN_PORTS = {
@@ -115,14 +124,14 @@ def source_provider(name):
 
 ENABLED_SOURCES = enabled_sources()
 SOURCES = (
-    ("ProxyScrape", "https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/countries/fr/data.txt"),
-    ("Proxifly", "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/FR/data.txt"),
+    *((f"ProxyScrape {country}", f"https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/countries/{country.lower()}/data.txt") for country in ALLOWED_COUNTRIES),
+    *((f"Proxifly {country}", f"https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/{country}/data.txt") for country in ALLOWED_COUNTRIES),
     ("MrMarble", "https://raw.githubusercontent.com/MrMarble/proxy-list/main/all.csv"),
     ("monosans", "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json"),
     # Données Proxmint, CC BY 4.0, https://proxmint.com/free-proxies
     ("Proxmint", "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.json"),
     ("HProxy", "https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/live.json"),
-    ("Litport", "https://raw.githubusercontent.com/litportnet/free-proxy-list/live/proxies/countries/fr/all.json"),
+    *((f"Litport {country}", f"https://raw.githubusercontent.com/litportnet/free-proxy-list/live/proxies/countries/{country.lower()}/all.json") for country in ALLOWED_COUNTRIES),
     # Données Proxio, CC BY 4.0, https://proxio.io
     ("Proxio", "https://raw.githubusercontent.com/proxio-io/proxy-list/main/all.json"),
     ("Dahono", "https://raw.githubusercontent.com/Dahono-com/free-proxy-list/main/proxies/proxies.json"),
@@ -226,44 +235,60 @@ def open_url(url):
     return opener.open(request, timeout=8)
 
 
-class FrenchRanges:
+COUNTRY_NAMES = {
+    "france": "FR", "belgium": "BE", "netherlands": "NL", "the netherlands": "NL",
+    "luxembourg": "LU", "germany": "DE", "switzerland": "CH", "italy": "IT",
+    "spain": "ES", "united kingdom": "GB", "great britain": "GB", "uk": "GB",
+    "denmark": "DK", "norway": "NO", "monaco": "MC", "andorra": "AD",
+}
+
+
+def country_code(value):
+    value = str(value or "").strip()
+    return COUNTRY_NAMES.get(value.casefold(), value.upper())
+
+
+class RegionalRanges:
     def __init__(self, rows):
         ranges = {4: [], 6: []}
         for row in rows:
-            if len(row) != 3 or row[2] != "FR":
+            if len(row) != 3 or row[2] not in ALLOWED_COUNTRIES:
                 continue
             start = ipaddress.ip_address(row[0])
             end = ipaddress.ip_address(row[1])
             if start.version != end.version or int(start) > int(end):
                 raise ValueError("Plage d'adresses invalide")
-            ranges[start.version].append((int(start), int(end)))
+            ranges[start.version].append((int(start), int(end), row[2]))
         self.ranges = {}
         for version, entries in ranges.items():
             entries.sort()
             merged = []
-            for start, end in entries:
-                if merged and start <= merged[-1][1] + 1:
-                    old_start, old_end = merged[-1]
-                    merged[-1] = (old_start, max(old_end, end))
+            for start, end, country in entries:
+                if merged and country == merged[-1][2] and start <= merged[-1][1] + 1:
+                    old_start, old_end, _ = merged[-1]
+                    merged[-1] = (old_start, max(old_end, end), country)
                 else:
-                    merged.append((start, end))
-            self.ranges[version] = ([start for start, _ in merged], [end for _, end in merged])
-        self.count = sum(len(starts) for starts, _ in self.ranges.values())
+                    merged.append((start, end, country))
+            self.ranges[version] = tuple([entry[i] for entry in merged] for i in range(3))
+        self.count = sum(len(starts) for starts, _, _ in self.ranges.values())
         if not self.count:
-            raise ValueError("Aucune plage française dans la base")
+            raise ValueError("Aucune plage de la région dans la base")
 
-    def __contains__(self, address):
-        starts, ends = self.ranges[address.version]
+    def country(self, address):
+        starts, ends, countries = self.ranges[address.version]
         value = int(address)
         index = bisect_right(starts, value) - 1
-        return index >= 0 and value <= ends[index]
+        return countries[index] if index >= 0 and value <= ends[index] else None
+
+    def __contains__(self, address):
+        return self.country(address) is not None
 
 
 def load_geoip():
     if GEOIP_CSV:
         opener = gzip.open if GEOIP_CSV.endswith(".gz") else open
         with opener(GEOIP_CSV, "rt", encoding="utf-8-sig", newline="") as stream:
-            return FrenchRanges(csv.reader(stream)), None
+            return RegionalRanges(csv.reader(stream)), None
 
     # IP Geolocation by DB-IP, https://db-ip.com, CC BY 4.0.
     month = date.today().replace(day=1)
@@ -273,7 +298,7 @@ def load_geoip():
         try:
             with open_url(url) as response, gzip.GzipFile(fileobj=response) as compressed:
                 with io.TextIOWrapper(compressed, encoding="utf-8", newline="") as stream:
-                    return FrenchRanges(csv.reader(stream)), release
+                    return RegionalRanges(csv.reader(stream)), release
         except (OSError, EOFError, ValueError, csv.Error) as error:
             last_error = error
     raise last_error
@@ -287,11 +312,13 @@ def public_ip(value):
 
 
 def source_entries(name, payload):
+    if source_provider(name) in {"proxyscrape", "proxifly", "litport"}:
+        name = name.split()[0]
     if name.startswith("HideIP "):
         protocol = name.split()[1]
         for line in payload.splitlines():
             endpoint, separator, country = line.strip().rpartition(":")
-            if separator and country.strip().casefold() in ("fr", "france"):
+            if separator and country_code(country) in ALLOWED_COUNTRIES:
                 match = AUTHORITY.fullmatch(endpoint.encode("ascii", errors="replace"))
                 if match:
                     yield ("http" if protocol == "connect" else protocol,
@@ -310,14 +337,14 @@ def source_entries(name, payload):
         if not {"scheme", "ip", "port", "country"}.issubset(rows.fieldnames or ()):
             raise ValueError("En-tête CSV inattendu")
         for row in rows:
-            if row["country"] == "FR":
+            if country_code(row["country"]) in ALLOWED_COUNTRIES:
                 yield row["scheme"], row["ip"], row["port"]
     elif name == "HProxy48h":
         rows = csv.DictReader(payload.splitlines())
         if not {"ip", "port", "protocols", "country"}.issubset(rows.fieldnames or ()):
             raise ValueError("En-tête CSV HProxy inattendu")
         for row in rows:
-            if row["country"] == "FR":
+            if country_code(row["country"]) in ALLOWED_COUNTRIES:
                 for protocol in (row["protocols"] or "").lower().split("|"):
                     if protocol == "https":
                         yield "http", row["ip"], row["port"]
@@ -334,16 +361,16 @@ def source_entries(name, payload):
             if name == "monosans":
                 geo = row.get("geolocation")
                 country = geo.get("country") if isinstance(geo, dict) else None
-                if (isinstance(country, dict) and country.get("iso_code") == "FR"
+                if (isinstance(country, dict) and country_code(country.get("iso_code")) in ALLOWED_COUNTRIES
                         and not row.get("username") and not row.get("password")):
                     yield row.get("protocol"), row.get("host"), row.get("port")
             elif name == "ProxyFree":
-                if row.get("country_code") == "FR" and isinstance(row.get("protocol"), str):
+                if country_code(row.get("country_code")) in ALLOWED_COUNTRIES and isinstance(row.get("protocol"), str):
                     protocol = row["protocol"].lower()
                     yield ("http" if protocol == "https" else protocol), row.get("ip"), row.get("port")
             elif name in {"HProxy", "Proxio", "Dahono", "GProxy"}:
-                country = str(row.get("code") or row.get("country")).casefold()
-                if country not in ("fr", "france"):
+                country = country_code(row.get("code") or row.get("country"))
+                if country not in ALLOWED_COUNTRIES:
                     continue
                 host, port = row.get("ip"), row.get("port")
                 if host is None:
@@ -370,7 +397,7 @@ def source_entries(name, payload):
                         yield "https", host, port
                     else:
                         yield protocol, host, port
-            elif str(row.get("country")).upper() == "FR":
+            elif country_code(row.get("country")) in ALLOWED_COUNTRIES:
                 yield row.get("protocol"), row.get("ip"), row.get("port")
 
 
@@ -379,7 +406,7 @@ def fetch_source(name, url):
         with open_url(url) as response:
             payload = response.read(SOURCE_LIMIT + 1)
     except HTTPError as error:
-        if name == "Litport" and error.code == 404:
+        if source_provider(name) in {"litport", "proxyscrape", "proxifly"} and error.code == 404:
             return []
         raise
     if len(payload) > SOURCE_LIMIT:
@@ -608,34 +635,34 @@ async def probe_endpoint(relay, tls_context, host, path, timeout, geoip=None):
             headers = await reader.readuntil(b"\r\n\r\n")
             status = http_status(headers)
             if status != 200:
-                return None, f"HTTP {status}", None, True
+                return None, f"HTTP {status}", None, True, None
             body = await probe_body(reader, headers)
             if geoip is not None:
                 response = json.loads(body)
                 if not isinstance(response, dict) or not isinstance(response.get("ip"), str):
                     raise ValueError("Réponse ipify invalide")
                 ip = public_ip(response["ip"])
-                if ipaddress.ip_address(ip) in geoip:
-                    return ip, "OK", connect_duration, False
-                # Sans plage française connue, ne valide pas ce relais.
-                return None, "pays non confirmé", None, False
+                country = geoip.country(ipaddress.ip_address(ip))
+                if country in ALLOWED_COUNTRIES:
+                    return ip, "OK", connect_duration, False, country
+                return None, "pays non confirmé", None, False, None
             fields = dict(line.split(b"=", 1) for line in body.splitlines() if b"=" in line)
-            country = fields.get(b"loc")
-            if country == b"FR":
-                return public_ip(fields.get(b"ip", b"").decode("ascii")), "OK", connect_duration, False
-            if country and re.fullmatch(rb"[A-Z]{2}", country) and country != b"XX":
-                return None, "hors FR", None, False
-            return None, "pays absent", None, True
+            country = country_code(fields.get(b"loc", b"").decode("ascii"))
+            if country in ALLOWED_COUNTRIES:
+                return public_ip(fields.get(b"ip", b"").decode("ascii")), "OK", connect_duration, False, country
+            if re.fullmatch(r"[A-Z]{2}", country) and country != "XX":
+                return None, OUTSIDE_REGION, None, False, None
+            return None, "pays absent", None, True, None
     except ProxyConnectRefused:
-        return None, "échec connexion", None, True
+        return None, "échec connexion", None, True, None
     except TimeoutError:
-        return None, "délai dépassé", None, writer is not None
+        return None, "délai dépassé", None, writer is not None, None
     except ssl.SSLError:
-        return None, "échec TLS", None, writer is not None
+        return None, "échec TLS", None, writer is not None, None
     except OSError:
-        return None, "échec connexion", None, writer is not None
+        return None, "échec connexion", None, writer is not None, None
     except (TypeError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
-        return None, "réponse invalide", None, writer is not None
+        return None, "réponse invalide", None, writer is not None, None
     finally:
         if writer is not None:
             writer.close()
@@ -643,15 +670,15 @@ async def probe_endpoint(relay, tls_context, host, path, timeout, geoip=None):
 
 async def probe_relay(relay, tls_context, geoip=None, fallback_counts=None):
     primary = await probe_endpoint(relay, tls_context, TRACE_HOST, "/cdn-cgi/trace", PROBE_TIMEOUT)
-    ip, outcome, duration, retry = primary
+    ip, outcome, duration, retry, country = primary
     if ip or not retry or geoip is None:
-        return ip, outcome, duration
-    ip, outcome, duration, _ = await probe_endpoint(
+        return ip, outcome, duration, country
+    ip, outcome, duration, _, country = await probe_endpoint(
         relay, tls_context, FALLBACK_TRACE_HOST, "/?format=json", FALLBACK_PROBE_TIMEOUT, geoip
     )
     if fallback_counts is not None:
         fallback_counts["ok" if ip else "unconfirmed" if outcome == "pays non confirmé" else "failed"] += 1
-    return ip, outcome, duration
+    return ip, outcome, duration, country
 
 
 # Classification indicative : les ASN d'accès exigent également un PTR d'abonné.
@@ -668,6 +695,13 @@ DEFAULT_CLASSIFICATION = {
     "cloud_ptr": [r"\.(?:ovh\.net|scaleway\.com|online\.net|amazonaws\.com|"
                   r"googleusercontent\.com|cloudapp\.azure\.com|your-server\.de|"
                   r"digitalocean\.com|vultr\.com|contaboserver\.net)$"],
+}
+# Règles complémentaires prudentes : ASN et PTR d'accès doivent correspondre.
+EU_ACCESS_PTR = {
+    "2856": [r"^host[0-9-]+\.range[0-9-]+\.btcentralplus\.com$"],
+    "5089": [r"^cpc[0-9]+-[a-z0-9-]+-cust[0-9]+\.[0-9-]+\.cable\.virginm\.net$"],
+    "3320": [r"^p[0-9a-f]+\.dip0\.t-ipconnect\.de$"],
+    "3352": [r"^[0-9]+\.red-[0-9-]+\.dynamicip\.rima-tde\.net$"],
 }
 CACHE_TTL = 7 * 86400
 UNKNOWN_TTL = 3600
@@ -781,6 +815,8 @@ class Classifier:
         if CLASSIFICATION_FILE.is_file():
             with CLASSIFICATION_FILE.open(encoding="utf-8") as stream:
                 self.rules = json.load(stream)
+        if REGION == "EU":
+            self.rules = {**self.rules, "access_ptr": {**EU_ACCESS_PTR, **self.rules["access_ptr"]}}
         self.cloud_asns = {str(asn) for asn in self.rules["cloud_asns"]}
         self.access_ptr = {str(asn): [re.compile(pattern, re.I) for pattern in patterns]
                            for asn, patterns in self.rules["access_ptr"].items()}
@@ -900,6 +936,7 @@ class Gateway:
     def __init__(self):
         self.console = Console()
         self.live = {}
+        self.relay_countries = {}
         self.active_clients = 0
         self.active_tunnels = 0
         self.started_at = time.monotonic()
@@ -957,7 +994,7 @@ class Gateway:
     def describe_relay(self, relay, ip):
         duration = self.latencies.get(relay)
         info = self.classifier.info(ip)
-        return {"relay": str(relay), "exit_ip": ip, "type": info.get("type", "unknown"),
+        return {"relay": str(relay), "exit_ip": ip, "country": self.relay_countries.get(relay), "type": info.get("type", "unknown"),
                 "asn": info.get("asn") or None, "operator": info.get("operator") or None,
                 "ptr": info.get("ptr") or None, "latency_ms": round(duration * 1000, 1) if duration is not None else None}
 
@@ -980,6 +1017,15 @@ class Gateway:
         gauge("clients_rejected_total", "Connections rejected by the client limit.",
               self.rejected_clients, "counter")
         gauge("tunnels_active", "Established HTTPS CONNECT tunnels.", self.active_tunnels)
+        family("region_info", "gauge", "Configured geographical profile.", [(f'{{region="{REGION}"}}', 1)])
+        for name, description, count in (
+            ("pool_relays_by_country", "Validated relays by exit country.",
+             lambda country: sum(self.relay_countries.get(relay) == country for relay in self.live)),
+            ("pool_exit_ips_by_country", "Distinct validated exit IP addresses by country.",
+             lambda country: len({ip for relay, ip in self.live.items() if self.relay_countries.get(relay) == country})),
+        ):
+            family(name, "gauge", description, [(f'{{country="{country}"}}', count(country))
+                   for country in ALLOWED_COUNTRIES])
         gauge("pool_relays", "Validated relays before routing exclusions.", len(self.live))
         gauge("pool_available_relays", "Validated relays eligible for new tunnels.", len(available))
         gauge("pool_exit_ips", "Distinct eligible exit IP addresses.", len(set(available.values())))
@@ -1023,11 +1069,11 @@ class Gateway:
         gauge("scan_last_duration_seconds", "Duration of the last completed scan.", self.scan_duration)
         family("probes_total", "counter", "Relay probes since startup, including retests.",
                [(f'{{result="{result}"}}', self.probe_totals[result])
-                for result in ("ok", "outside_fr", "failed")])
+                for result in ("ok", "outside_fr", "outside_region", "failed")])
         family("probe_fallback_total", "counter", "Secondary ipify probes by outcome.",
                [(f'{{result="{result}"}}', self.fallback_probe_totals[result])
                 for result in ("ok", "unconfirmed", "failed")])
-        gauge("probe_fallback_available", "Whether the local French ranges are available for ipify probes.",
+        gauge("probe_fallback_available", "Whether the local regional ranges are available for ipify probes.",
               int(self.geoip is not None))
         family("source_fetches_total", "counter", "Source downloads since startup.",
                [(f'{{result="{result}"}}', self.source_totals[result]) for result in ("ok", "failed", "skipped")])
@@ -1037,7 +1083,7 @@ class Gateway:
         for name, description, value in (
             ("source_enabled", "Whether a provider is enabled.",
              lambda source: int(source in ENABLED_SOURCES)),
-            ("source_candidates", "Distinct French candidates from the provider in the last scan.",
+            ("source_candidates", "Distinct regional candidates from the provider in the last scan.",
              lambda source: len(self.source_candidates.get(source, ()))),
             ("source_live_relays", "Current validated pool relays found in that provider.",
              lambda source: len(live_counts[source])),
@@ -1077,11 +1123,13 @@ class Gateway:
             proxies = [self.describe_relay(relay, ip) for relay, ip in self.live.items()
                        if self.route_allowed(relay, ip, mode)]
             proxies.sort(key=lambda relay: (relay["latency_ms"] is None, relay["latency_ms"]))
-            return 200, {"proxies": proxies, "count": len(proxies)}
+            return 200, {"proxies": proxies, "count": len(proxies), "region": REGION}
         if action == "status":
             current = route.current if route.current and self.matches_mode(route.current[1], mode) else None
             return 200, {
                 "mode": mode,
+                "region": REGION,
+                "countries": list(ALLOWED_COUNTRIES),
                 "current": self.describe_relay(*current) if current else None,
                 "sticky_seconds": max(0, math.ceil(route.expires - now)) if current else 0,
                 "rotate_from": route.forced_from,
@@ -1145,7 +1193,7 @@ class Gateway:
     async def update_geoip(self):
         if time.monotonic() < self.geoip_due:
             return
-        self.console.log("[GEOIP] Lecture de la base française")
+        self.console.log("[GEOIP] Lecture de la base régionale")
         try:
             self.geoip, release = await asyncio.to_thread(load_geoip)
         except (OSError, EOFError, ValueError, csv.Error) as error:
@@ -1154,7 +1202,7 @@ class Gateway:
         else:
             self.geoip_due = time.monotonic() + (86400 if release is None else 7 * 86400)
             dataset = "CSV local" if release is None else f"DB-IP Lite {release} (db-ip.com)"
-            self.console.log(f"[GEOIP] {dataset}, {self.geoip.count} plages FR")
+            self.console.log(f"[GEOIP] {dataset}, {self.geoip.count} plages {REGION}")
 
     async def refresh(self):
         started = time.monotonic()
@@ -1196,7 +1244,7 @@ class Gateway:
                 self.source_totals["skipped"] += len(BROAD_SOURCES)
                 for name, _, _ in BROAD_SOURCES:
                     self.source_totals_by_provider[source_provider(name), "skipped"] += 1
-                self.console.log(f"[GEOIP] {len(BROAD_SOURCES)} flux mondiaux ignorés sans base FR")
+                self.console.log(f"[GEOIP] {len(BROAD_SOURCES)} flux mondiaux ignorés sans base régionale")
                 return []
             return await asyncio.gather(*(
                 download(name, fetch_broad_source, url, protocol, self.geoip)
@@ -1240,23 +1288,26 @@ class Gateway:
 
         async def check(relay):
             async with slots:
-                ip, outcome, duration = await probe_relay(
+                ip, outcome, duration, country = await probe_relay(
                     relay, self.tls_context, self.geoip, self.fallback_probe_totals
                 )
             self.results[outcome] += 1
-            self.probe_totals["ok" if ip else "outside_fr" if outcome == "hors FR" else "failed"] += 1
+            self.probe_totals["ok" if ip else ("outside_fr" if REGION == "FR" else "outside_region")
+                              if outcome == OUTSIDE_REGION else "failed"] += 1
             self.retested += relay in known
             if ip:
                 self.failed_probes.pop(relay, None)
                 self.live[relay] = ip
+                self.relay_countries[relay] = country
                 self.observe_latency(relay, duration)
             else:
-                ttl = FOREIGN_PROBE_TTL if outcome == "hors FR" else FAILED_PROBE_TTL
+                ttl = FOREIGN_PROBE_TTL if outcome == OUTSIDE_REGION else FAILED_PROBE_TTL
                 self.failed_probes[relay] = time.monotonic() + ttl
                 self.failed_probes.move_to_end(relay)
                 if len(self.failed_probes) > MAX_FAILED_PROBES:
                     self.failed_probes.popitem(last=False)
                 self.live.pop(relay, None)
+                self.relay_countries.pop(relay, None)
                 self.latencies.pop(relay, None)
             for route in self.routes.values():
                 if route.current and route.current[0] == relay and route.current[1] != ip:
@@ -1277,12 +1328,13 @@ class Gateway:
             kept.update(dict.fromkeys(ranked))
             healthy = {relay: healthy[relay] for relay in list(kept)[:MAX_POOL_RELAYS]}
         self.live = healthy
+        self.relay_countries = {relay: country for relay, country in self.relay_countries.items() if relay in self.live}
         self.latencies = {relay: duration for relay, duration in self.latencies.items() if relay in self.live}
         live_ips = set(self.live.values())
         for route in self.routes.values():
             route.last_used = {ip: timestamp for ip, timestamp in route.last_used.items() if ip in live_ips}
         summary = ", ".join(f"{count} {result}" for result, count in self.results.most_common())
-        self.console.log(f"[POOL] {len(self.live)} relais, {len(set(self.live.values()))} IP FR"
+        self.console.log(f"[POOL] {len(self.live)} relais, {len(set(self.live.values()))} IP {REGION}"
                          f" | {summary or 'aucun candidat'}")
         self.next_scan = time.monotonic() + CHECK_INTERVAL
         self.state = "attente"
@@ -1301,7 +1353,7 @@ class Gateway:
                 remaining = max(0, int(self.next_scan - time.monotonic() + 0.999))
                 progress = f"prochain scan dans {remaining}s" if self.next_scan else "démarrage"
             self.console.status(f"[{self.cycle}] {progress} | "
-                                f"{len(self.live)} relais / {len(set(self.live.values()))} IP FR")
+                                f"{len(self.live)} relais / {len(set(self.live.values()))} IP {REGION}")
             await asyncio.sleep(STATUS_INTERVAL)
 
     async def refresh_loop(self):

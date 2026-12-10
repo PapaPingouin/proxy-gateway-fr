@@ -1,6 +1,6 @@
 # Proxy Gateway FR
 
-Proxy HTTP `CONNECT` pour faire transiter des connexions HTTPS via des relais publics dont l’IP de sortie est en France. La passerelle actualise son pool, teste les relais en TLS, les classe par latence et bascule automatiquement en cas de panne. L’IP est conservée jusqu’à 10 minutes tant que le relais répond assez vite. Les cookies restent gérés par le navigateur ou le client HTTPS.
+Proxy HTTP `CONNECT` pour faire transiter des connexions HTTPS via des relais publics dont l’IP de sortie est en France ou en Europe de l’Ouest, selon le profil choisi. La passerelle actualise son pool, teste les relais en TLS, les classe par latence et bascule automatiquement en cas de panne. L’IP est conservée jusqu’à 10 minutes tant que le relais répond assez vite. Les cookies restent gérés par le navigateur ou le client HTTPS.
 
 ## Architecture
 
@@ -20,7 +20,7 @@ Sur Alpine vierge, utilise `sh` si Bash est absent. Si le téléchargement HTTPS
 wget -qO- https://raw.githubusercontent.com/PapaPingouin/proxy-gateway-fr/main/install.sh | sh
 ```
 
-L’installateur demande l’adresse d’écoute et les trois ports (par défaut **`0.0.0.0`** sur 8887, 8888 et 8889, ports 1024 à 65535), puis le jeton API et les fournisseurs de listes de relais à activer. Entrée génère un jeton aléatoire sur une première installation. Il démarre le service **`gateway`**, l’active au démarrage et vérifie que l’API répond. OpenRC ou systemd relance le processus après une sortie inattendue. Relance la même commande pour mettre à jour le script et conserver les réglages proposés, ou saisis `random` à l’invite du jeton pour le remplacer.
+L’installateur demande l’adresse d’écoute et les trois ports (par défaut **`0.0.0.0`** sur 8887, 8888 et 8889, ports 1024 à 65535), puis le profil géographique (FR/EU), le jeton API et les fournisseurs de listes de relais à activer. Entrée génère un jeton aléatoire sur une première installation. Il démarre le service **`gateway`**, l’active au démarrage et vérifie que l’API répond. OpenRC ou systemd relance le processus après une sortie inattendue. Relance la même commande pour mettre à jour le script et conserver les réglages proposés, ou saisis `random` à l’invite du jeton pour le remplacer.
 
 | Action | Alpine | Debian |
 |---|---|---|
@@ -29,6 +29,17 @@ L’installateur demande l’adresse d’écoute et les trois ports (par défaut
 | Logs | Syslog, tag `gateway` | `journalctl -u gateway -f` |
 
 La configuration et le jeton sont dans `/etc/proxy-gateway-fr.env`, lisible par root. Si le pare-feu du LXC filtre les connexions entrantes, autorise le port depuis les clients prévus. Le tunnel `CONNECT` est accessible sans jeton. L’API exige le jeton après installation. Garde le port sur un réseau de confiance et utilise un tunnel SSH pour administrer à distance depuis un réseau non fiable.
+
+## Région de sortie
+
+| Profil | Pays autorisés |
+|---|---|
+| `FR` (par défaut) | France |
+| `EU` | France, Belgique, Pays-Bas, Luxembourg, Allemagne, Suisse, Italie, Espagne, Royaume-Uni, Danemark, Norvège, Monaco, Andorre |
+
+Le profil `EU` désigne ici une sélection géographique, pas l’Union européenne. Il concerne les trois ports et conserve un seul pool. Le pays est vérifié sur l’IP de sortie observée en HTTPS, et non uniquement sur l’adresse du relais indiquée par les listes.
+
+Choisis le profil à l’installation/réinstallation, ou modifie `GATEWAY_REGION=EU` dans `/etc/proxy-gateway-fr.env` puis redémarre le service. Sans réglage, le mode FR reste actif. En lancement manuel : `GATEWAY_REGION=EU python3 gateway.py`.
 
 ## Sources de relais
 
@@ -52,6 +63,8 @@ L’installateur propose l’activation de chaque fournisseur, une question à l
 | [HProxy 48h](https://github.com/hproxy-com/free-proxy-list) | `hproxy48h` | Facultatif | [CSV élargi](https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/all.csv) | 30 min |
 | [Komutan234](https://github.com/komutan234/Proxy-List-Free) | `komutan234` | Facultatif | [HTTP](https://raw.githubusercontent.com/komutan234/Proxy-List-Free/main/proxies/http.txt), [SOCKS4](https://raw.githubusercontent.com/komutan234/Proxy-List-Free/main/proxies/socks4.txt), [SOCKS5](https://raw.githubusercontent.com/komutan234/Proxy-List-Free/main/proxies/socks5.txt) | 10 min |
 
+Les liens FR du tableau sont des exemples : en mode EU, ProxyScrape, Proxifly et Litport sont interrogés pour chaque pays autorisé. Un flux national absent (HTTP 404) est considéré comme vide. Les sources mondiales sont filtrées localement.
+
 Les données de [Proxmint](https://proxmint.com/free-proxies) et de [Proxio](https://proxio.io) sont attribuées à leurs fournisseurs respectifs (CC BY 4.0).
 
 Tu peux aussi modifier directement `GATEWAY_SOURCES` dans `/etc/proxy-gateway-fr.env`, puis redémarrer le service. Exemple :
@@ -62,13 +75,13 @@ GATEWAY_SOURCES=proxyscrape,proxifly,hproxy,litport,hideip
 
 Le cycle automatique démarre 10 minutes après la fin du scan précédent. Modifie `GATEWAY_CHECK_INTERVAL` (en secondes) dans `/etc/proxy-gateway-fr.env` puis redémarre le service pour l’ajuster, par exemple `GATEWAY_CHECK_INTERVAL=900` pour 15 minutes. Les fréquences minimum des fournisseurs indiquées ci-dessus restent appliquées, y compris lors d’un rafraîchissement manuel.
 
-Les résultats des fournisseurs sont gardés temporairement en mémoire entre deux récupérations. Les doublons sont éliminés et les candidats filtrés sur la France avant les sondes HTTPS. Trois téléchargements au maximum s’exécutent simultanément, et jusqu’à 768 nouveaux relais sont testés par scan, en plus des retests du pool. Les relais qui échouent sont mis en pause 10 minutes (30 minutes pour une IP hors France). L’API `refresh` déclenche un scan en respectant ces délais.
+Les résultats des fournisseurs sont gardés temporairement en mémoire entre deux récupérations. Les doublons sont éliminés et les candidats filtrés sur les pays autorisés avant les sondes HTTPS. Même en EU, le pool est limité à 512 relais et les tests à 48 simultanés. La base DB-IP ne conserve que les plages des pays autorisés. Trois téléchargements au maximum s’exécutent simultanément, et jusqu’à 768 nouveaux relais sont testés par scan, en plus des retests du pool. Les relais qui échouent sont mis en pause 10 minutes (30 minutes pour une IP explicitement hors région). L’API `refresh` déclenche un scan en respectant ces délais.
 
 Les listes peuvent contenir les mêmes relais. Komutan234 agrège notamment ProxyScrape et TheSpeedX ; son apport exclusif peut donc être limité. Le flux HProxy 48h ajoute des candidats ayant fonctionné récemment, y compris des relais momentanément indisponibles. Il peut augmenter le nombre de sondes en échec ; les pauses après échec restent appliquées. Pour évaluer l’apport réel d’une source, compare `gateway_source_candidates`, `gateway_source_live_relays` et `gateway_source_unique_live_relays`. Ce dernier compte les relais opérationnels présents dans une seule des listes connues de la passerelle.
 
 ## Validation des relais
 
-Le test principal ouvre un tunnel HTTPS vers [Cloudflare Trace](https://www.cloudflare.com/cdn-cgi/trace), valide le certificat TLS du site et lit l’IP de sortie et le pays. Si le site est inaccessible alors que le relais répond, une seconde sonde HTTPS interroge [ipify](https://www.ipify.org/). L’IP réellement observée est alors comparée aux plages françaises DB-IP Lite chargées localement. Sans confirmation française, le relais reste exclu. Un pays étranger explicitement retourné par Cloudflare ne déclenche pas de seconde sonde. Si la base DB-IP est indisponible, le test Cloudflare continue seul.
+Le test principal ouvre un tunnel HTTPS vers [Cloudflare Trace](https://www.cloudflare.com/cdn-cgi/trace), valide le certificat TLS du site et lit l’IP de sortie et le pays. Si le site est inaccessible alors que le relais répond, une seconde sonde HTTPS interroge [ipify](https://www.ipify.org/). L’IP réellement observée est alors comparée aux plages DB-IP Lite des pays autorisés chargées localement. Sans confirmation du pays autorisé, le relais reste exclu. Un pays hors région explicitement retourné par Cloudflare ne déclenche pas de seconde sonde. Si la base DB-IP est indisponible, le test Cloudflare continue seul.
 
 Pour SOCKS4, la passerelle tente SOCKS4a (résolution DNS distante), puis SOCKS4 classique si nécessaire (résolution IPv4 locale). Le mode fonctionnel est mémorisé pendant une heure pour éviter de répéter le double essai. Le nom TLS du site reste celui choisi par le client ou la sonde.
 
@@ -86,11 +99,11 @@ Une seule passerelle entretient un pool commun. Chaque port dispose de son propr
 
 Une IP provisoirement non classée reste utilisable sur le port `all`. Un port spécialisé renvoie `502` lorsqu’aucun relais du type demandé ne répond. La classification est indicative : un ASN ou un nom DNS ne prouve pas la nature exacte de l’abonnement.
 
-La classification s’effectue uniquement sur l’IP de sortie française validée, en arrière-plan avec un seul worker. [RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info) fournit le préfixe et l’ASN ; AS Overview fournit le nom de l’opérateur. Les résultats ASN sont réutilisés par CIDR. Les ASN d’hébergement connus suffisent pour le mode cloud ; les ASN d’accès sont croisés avec des motifs reverse DNS (Orange/Sosh, Free, SFR/RED, Numericable, Bouygues/B&You). Pour un ASN inconnu des règles, un PTR cloud connu est aussi confirmé par résolution directe avant de classer l’IP.
+La classification s’effectue uniquement sur l’IP de sortie validée, en arrière-plan avec un seul worker. [RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info) fournit le préfixe et l’ASN ; AS Overview fournit le nom de l’opérateur. Les résultats ASN sont réutilisés par CIDR. Les ASN d’hébergement connus suffisent pour le mode cloud ; les ASN d’accès sont croisés avec des motifs reverse DNS (Orange/Sosh, Free, SFR/RED, Numericable, Bouygues/B&You). En EU, des règles complémentaires ASN + PTR couvrent notamment [BT](https://ipinfo.io/86.189.131.10), [Virgin Media](https://ipinfo.io/ips/82.7.149.0/24), [Deutsche Telekom](https://ipinfo.io/ips/91.12.19.0/24) et [Telefónica](https://ipinfo.io/ips/81.33.80.0/24). La couverture résidentielle européenne reste partielle : un opérateur non reconnu reste `unknown` et accessible sur 8888. Pour un ASN inconnu des règles, un PTR cloud connu est aussi confirmé par résolution directe avant de classer l’IP.
 
 **Fichiers et réglages :**
 
-- `/opt/gateway/classification.json` : ASN et regex modifiables, initialisés à l’installation. Redémarre le service après modification ; les classifications précédentes sont alors recalculées si les règles ont changé.
+- `/opt/gateway/classification.json` : ASN et regex modifiables, initialisés à l’installation. Redémarre le service après modification ; les classifications précédentes sont alors recalculées si les règles ont changé. En EU, les règles complémentaires intégrées sont fusionnées avec les règles locales, qui priment par ASN (une liste vide permet de désactiver une règle complémentaire).
 - `/var/lib/proxy-gateway-fr/asn-cache.csv` : préfixe, ASN, opérateur et expiration.
 - `/var/lib/proxy-gateway-fr/ip-cache.csv` : IP, ASN, opérateur, PTR, type, expiration et signature des règles.
 
@@ -110,7 +123,7 @@ Le premier scan peut prendre un moment. `502` signifie qu’aucun relais utilisa
 
 ### API d’administration
 
-Sur chacun des ports, sous `/_gateway`. Les commandes `proxies`, `status`, `rotate` et `use` concernent le mode du port interrogé. Les bannissements et les scans s’appliquent au pool commun. Les relais renvoyés incluent `type`, `asn`, `operator` et `ptr`. Exemple en root sur le serveur, avec les paramètres par défaut :
+Sur chacun des ports, sous `/_gateway`. Les commandes `proxies`, `status`, `rotate` et `use` concernent le mode du port interrogé. Les bannissements et les scans s’appliquent au pool commun. Les relais renvoyés incluent `country`, `type`, `asn`, `operator` et `ptr`. `status` indique aussi le profil `region` et les codes `countries` autorisés. Exemple en root sur le serveur, avec les paramètres par défaut :
 
 ```sh
 . /etc/proxy-gateway-fr.env
@@ -147,6 +160,8 @@ scrape_configs:
 
 | Métrique | Information |
 |---|---|
+| `gateway_region_info` | Profil géographique actif |
+| `gateway_pool_relays_by_country` / `gateway_pool_exit_ips_by_country` | Relais et IP distinctes par code pays ISO (`country`) |
 | `gateway_tunnels_active` | Tunnels HTTPS ouverts |
 | `gateway_pool_relays_by_type` / `gateway_pool_exit_ips_by_type` | Relais et IP distinctes par `type` |
 | `gateway_pool_available_relays_by_mode` / `gateway_tunnels_active_by_mode` | Relais éligibles et tunnels par `mode` |
@@ -158,13 +173,13 @@ scrape_configs:
 | `gateway_relay_connect_duration_seconds` | Histogramme du délai du relais retenu |
 | `gateway_traffic_bytes_total` | Volume montant et descendant |
 | `gateway_relay_selections_total` / `gateway_bans_active` | Changements de relais et bannissements actifs |
-| `gateway_probes_total` / `gateway_source_fetches_total` | Résultats cumulés des tests et récupérations |
+| `gateway_probes_total` / `gateway_source_fetches_total` | Résultats cumulés des tests et récupérations (hors zone : `outside_fr` en FR, `outside_region` en EU) |
 | `gateway_source_enabled` | Activation de chaque fournisseur |
 | `gateway_source_candidates` / `gateway_source_live_relays` / `gateway_source_unique_live_relays` | Candidats, relais opérationnels et apport exclusif par fournisseur |
 | `gateway_source_fetches_by_source_total` | Récupérations par fournisseur et résultat |
 | `gateway_scan_cooldown_skipped` / `gateway_scan_deferred` | Candidats en pause et reportés au scan suivant |
 | `gateway_probe_fallback_total` | Résultats des sondes de secours ipify (`ok`, `unconfirmed`, `failed`) |
-| `gateway_probe_fallback_available` | Base locale française disponible pour la validation de secours |
+| `gateway_probe_fallback_available` | Base locale régionale disponible pour la validation de secours |
 | `gateway_scan_last_completed_timestamp_seconds` | Dernier scan terminé (timestamp Unix) |
 
 Deux exemples PromQL pour Grafana :
