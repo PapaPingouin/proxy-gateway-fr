@@ -94,6 +94,7 @@ SOURCE_PROVIDERS = {
     "gproxy": ("GProxy", False, 1800),
     "proxyfree": ("Proxy-Free", True, 1800),
     "hproxy48h": ("HProxy 48h", False, 1800),
+    "komutan234": ("Komutan234", False, 300),
 }
 
 
@@ -133,11 +134,13 @@ SOURCES = (
 )
 SOURCES = tuple(feed for feed in SOURCES if source_provider(feed[0]) in ENABLED_SOURCES)
 BROAD_SOURCES = tuple(
-    (f"TheSpeedX {protocol}",
-     f"https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/{protocol}.txt",
-     protocol)
+    (f"{name} {protocol}", f"{base}/{protocol}.txt", protocol)
+    for name, base in (
+        ("TheSpeedX", "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master"),
+        ("Komutan234", "https://raw.githubusercontent.com/komutan234/Proxy-List-Free/main/proxies"),
+    )
+    if source_provider(name) in ENABLED_SOURCES
     for protocol in ("http", "socks4", "socks5")
-    if "thespeedx" in ENABLED_SOURCES
 )
 GEOIP_CSV = os.getenv("GATEWAY_GEOIP_CSV")
 PROTOCOLS = {"http", "https", "socks4", "socks5"}
@@ -1191,7 +1194,8 @@ class Gateway:
             if self.geoip is None:
                 self.sources_done += len(BROAD_SOURCES)
                 self.source_totals["skipped"] += len(BROAD_SOURCES)
-                self.source_totals_by_provider["thespeedx", "skipped"] += len(BROAD_SOURCES)
+                for name, _, _ in BROAD_SOURCES:
+                    self.source_totals_by_provider[source_provider(name), "skipped"] += 1
                 self.console.log(f"[GEOIP] {len(BROAD_SOURCES)} flux mondiaux ignorés sans base FR")
                 return []
             return await asyncio.gather(*(

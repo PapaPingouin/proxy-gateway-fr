@@ -50,6 +50,7 @@ L’installateur propose l’activation de chaque fournisseur, une question à l
 | [GProxy](https://github.com/gproxynet/free-proxy-list) | `gproxy` | Facultatif | [JSON](https://raw.githubusercontent.com/gproxynet/free-proxy-list/main/proxies.json) | 30 min |
 | [Proxy-Free](https://github.com/proxy-free/free-proxy-list) | `proxyfree` | ✅ | [JSON](https://raw.githubusercontent.com/proxy-free/free-proxy-list/main/proxies.json) | 30 min |
 | [HProxy 48h](https://github.com/hproxy-com/free-proxy-list) | `hproxy48h` | Facultatif | [CSV élargi](https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/all.csv) | 30 min |
+| [Komutan234](https://github.com/komutan234/Proxy-List-Free) | `komutan234` | Facultatif | [HTTP](https://raw.githubusercontent.com/komutan234/Proxy-List-Free/main/proxies/http.txt), [SOCKS4](https://raw.githubusercontent.com/komutan234/Proxy-List-Free/main/proxies/socks4.txt), [SOCKS5](https://raw.githubusercontent.com/komutan234/Proxy-List-Free/main/proxies/socks5.txt) | 5 min |
 
 Les données de [Proxmint](https://proxmint.com/free-proxies) et de [Proxio](https://proxio.io) sont attribuées à leurs fournisseurs respectifs (CC BY 4.0).
 
@@ -61,7 +62,7 @@ GATEWAY_SOURCES=proxyscrape,proxifly,hproxy,litport,hideip
 
 Les résultats des fournisseurs sont gardés temporairement en mémoire entre deux récupérations. Les doublons sont éliminés et les candidats filtrés sur la France avant les sondes HTTPS. Trois téléchargements au maximum s’exécutent simultanément, et jusqu’à 768 nouveaux relais sont testés par scan, en plus des retests du pool. Les relais qui échouent sont mis en pause 10 minutes (30 minutes pour une IP hors France). L’API `refresh` déclenche un scan en respectant ces délais.
 
-Les listes peuvent contenir les mêmes relais. Le flux HProxy 48h ajoute des candidats ayant fonctionné récemment, y compris des relais momentanément indisponibles. Il peut augmenter le nombre de sondes en échec ; les pauses après échec restent appliquées. Pour évaluer l’apport réel d’une source, compare `gateway_source_candidates`, `gateway_source_live_relays` et `gateway_source_unique_live_relays`. Ce dernier compte les relais opérationnels présents dans une seule des listes connues de la passerelle.
+Les listes peuvent contenir les mêmes relais. Komutan234 agrège notamment ProxyScrape et TheSpeedX ; son apport exclusif peut donc être limité. Le flux HProxy 48h ajoute des candidats ayant fonctionné récemment, y compris des relais momentanément indisponibles. Il peut augmenter le nombre de sondes en échec ; les pauses après échec restent appliquées. Pour évaluer l’apport réel d’une source, compare `gateway_source_candidates`, `gateway_source_live_relays` et `gateway_source_unique_live_relays`. Ce dernier compte les relais opérationnels présents dans une seule des listes connues de la passerelle.
 
 ## Validation des relais
 
