@@ -55,9 +55,9 @@ Choisis le profil à l’installation/réinstallation, ou modifie `GATEWAY_REGIO
 
 ## Sources de relais
 
-L’installateur propose l’activation de chaque fournisseur, une question à la fois. À la réinstallation, Entrée conserve le choix précédent ; les réponses `o` et `n` permettent de le modifier. Sans terminal interactif, les valeurs précédentes sont conservées (ou les valeurs par défaut lors d’une première installation).
+L’installateur propose d’abord **d’activer toutes les sources**, y compris les facultatives (Entrée ou `o`). Réponds `n` pour les choisir une à une. Dans ce cas, les choix précédents sont proposés à la réinstallation ; le tableau indique les choix initiaux en mode individuel. Sans terminal interactif, les valeurs précédentes sont conservées, ou toutes les sources sont activées lors d’une première installation.
 
-| Fournisseur | Identifiant | Par défaut | Flux utilisé | Fréquence minimale de récupération |
+| Fournisseur | Identifiant | Choix individuel initial | Flux utilisé | Fréquence minimale de récupération |
 |---|---|:---:|---|---:|
 | [ProxyScrape](https://github.com/ProxyScrape/free-proxy-list) | `proxyscrape` | ✅ | [FR TXT](https://raw.githubusercontent.com/ProxyScrape/free-proxy-list/main/proxies/countries/fr/data.txt) | 10 min |
 | [Proxifly](https://github.com/proxifly/free-proxy-list) | `proxifly` | ✅ | [FR TXT](https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/FR/data.txt) | 10 min |
@@ -87,7 +87,7 @@ GATEWAY_SOURCES=proxyscrape,proxifly,hproxy,litport,hideip
 
 Le cycle automatique démarre 10 minutes après la fin du scan précédent. Modifie `GATEWAY_CHECK_INTERVAL` (en secondes) dans `/etc/proxy-gateway-fr.env` puis redémarre le service pour l’ajuster, par exemple `GATEWAY_CHECK_INTERVAL=900` pour 15 minutes. Les fréquences minimum des fournisseurs indiquées ci-dessus restent appliquées, y compris lors d’un rafraîchissement manuel.
 
-Les résultats des fournisseurs sont gardés temporairement en mémoire entre deux récupérations. Les doublons sont éliminés et les candidats filtrés sur les pays autorisés avant les sondes HTTPS. Même en EU, le pool est limité à 512 relais et les tests à 48 simultanés. La base DB-IP ne conserve que les plages des pays autorisés. Trois téléchargements au maximum s’exécutent simultanément, et jusqu’à 768 nouveaux relais sont testés par scan, en plus des retests du pool. Les relais qui échouent sont mis en pause 10 minutes (30 minutes pour une IP explicitement hors région). L’API `refresh` déclenche un scan en respectant ces délais.
+Les résultats des fournisseurs sont gardés temporairement en mémoire entre deux récupérations. Les doublons sont éliminés et les candidats filtrés sur les pays autorisés avant les sondes HTTPS. Même en EU, le pool est limité à 512 relais et les tests à 48 simultanés. La base DB-IP ne conserve que les plages des pays autorisés. Trois téléchargements au maximum s’exécutent simultanément, et jusqu’à 768 nouveaux relais sont testés par scan, en plus des retests du pool. En EU, jusqu’à la moitié de ce budget est réservée aux candidats français lorsqu’ils sont disponibles (pays de la liste ou adresse du relais via DB-IP) ; le pays de sortie est toujours vérifié. Jusqu’à un quart des places du pool est aussi réservé aux sorties françaises, en plus des réserves par type, sans augmenter le plafond global. Les relais qui échouent sont mis en pause 10 minutes (30 minutes pour une IP explicitement hors région). L’API `refresh` déclenche un scan en respectant ces délais.
 
 Les listes peuvent contenir les mêmes relais. Komutan234 agrège notamment ProxyScrape et TheSpeedX ; son apport exclusif peut donc être limité. Le flux HProxy 48h ajoute des candidats ayant fonctionné récemment, y compris des relais momentanément indisponibles. Il peut augmenter le nombre de sondes en échec ; les pauses après échec restent appliquées. Pour évaluer l’apport réel d’une source, compare `gateway_source_candidates`, `gateway_source_live_relays` et `gateway_source_unique_live_relays`. Ce dernier compte les relais opérationnels présents dans une seule des listes connues de la passerelle.
 
@@ -113,9 +113,18 @@ Une IP provisoirement non classée reste utilisable sur le port `all`. Un port s
 
 La classification s’effectue uniquement sur l’IP de sortie validée, en arrière-plan avec un seul worker. [RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info) fournit le préfixe et l’ASN ; AS Overview fournit le nom de l’opérateur. Les résultats ASN sont réutilisés par CIDR. Les ASN d’hébergement connus suffisent pour le mode cloud ; les ASN d’accès sont croisés avec des motifs reverse DNS (Orange/Sosh, Free, SFR/RED, Numericable, Bouygues/B&You). Des règles complémentaires ASN + PTR couvrent notamment [BT](https://ipinfo.io/86.189.131.10), [Virgin Media](https://ipinfo.io/ips/82.7.149.0/24), [Deutsche Telekom](https://ipinfo.io/ips/91.12.19.0/24) et [Telefónica](https://ipinfo.io/ips/81.33.80.0/24). La couverture résidentielle européenne reste partielle : un opérateur non reconnu reste `unknown` et accessible sur 8888. Pour un ASN inconnu des règles, un PTR cloud connu est aussi confirmé par résolution directe avant de classer l’IP.
 
+**Politique résidentielle (sans nouvelle dépendance) :**
+
+- `GATEWAY_RESIDENTIAL_POLICY=isp` (par défaut) : conserve les classifications ASN + PTR, et accepte aussi une IP appartenant à un ASN d’accès répertorié si son PTR est absent ou présente un motif d’abonné. Un PTR de cloud, serveur, entreprise, routeur ou autre indice d’infrastructure n’est pas accepté par ce mécanisme.
+- `GATEWAY_RESIDENTIAL_POLICY=strict` : exige une correspondance ASN + PTR d’abonné connue, comme auparavant. Modifie la variable dans `/etc/proxy-gateway-fr.env` puis redémarre.
+
+L’inférence ASN couvre les réseaux d’accès fixes et mobiles des principaux opérateurs, notamment [Orange](https://ipinfo.io/AS3215), [Free Mobile](https://ipinfo.io/AS51207), [Proximus](https://ipinfo.io/AS5432), [Telenet](https://ipinfo.io/AS6848), [KPN](https://ipinfo.io/AS1136), [Vodafone DE](https://ipinfo.io/AS3209), [TIM](https://ipinfo.io/AS3269), [Sky](https://ipinfo.io/AS5607), [Swisscom](https://ipinfo.io/AS3303), [Telenor](https://ipinfo.io/AS2119), [TDC](https://www.iplocate.io/AS3292), [POST Luxembourg](https://ipinfo.io/AS6661), [Monaco Telecom](https://ipinfo.io/AS6758) et [Andorra Telecom](https://ipinfo.io/AS6752). Ce sont des indices de réseau d’accès, et non une preuve d’abonnement particulier : ces réseaux peuvent aussi desservir des entreprises.
+
+L’API indique `classification_evidence` : `asn_ptr` (règle d’accès ASN + PTR), `asn_access` (inférence), `cloud_asn`, `cloud_ptr`, `pending`, `asn_unavailable`, `ptr_missing` ou `unmatched`. Les IP en attente ou non reconnues ne deviennent pas automatiquement résidentielles. La politique ISP réutilise les observations ASN/PTR valides du cache, même si leur type strict était `unknown`.
+
 **Fichiers et réglages :**
 
-- `/opt/gateway/classification.json` : ASN et regex modifiables, initialisés à l’installation. Redémarre le service après modification ; les classifications précédentes sont alors recalculées si les règles ont changé. Les règles complémentaires intégrées sont fusionnées avec les règles locales, qui priment par ASN (une liste vide permet de désactiver une règle complémentaire). Le changement FR/EU ne réinitialise pas le cache : les anciennes classifications compatibles sont conservées.
+- `/opt/gateway/classification.json` : ASN et regex modifiables, initialisés à l’installation. Redémarre le service après modification ; les classifications précédentes sont alors recalculées si les règles ont changé. Les règles complémentaires intégrées sont fusionnées avec les règles locales, qui priment par ASN (une liste vide permet de désactiver une règle complémentaire). La clé facultative `access_asns` permet de remplacer la liste des ASN d'accès autorisés pour l’inférence (tableau d'ASN ; `[]` la désactive). Le changement FR/EU ne réinitialise pas le cache : les anciennes classifications compatibles sont conservées.
 - `/var/lib/proxy-gateway-fr/asn-cache.csv` : préfixe, ASN, opérateur et expiration.
 - `/var/lib/proxy-gateway-fr/ip-cache.csv` : IP, ASN, opérateur, PTR, type, expiration et signature des règles.
 - `/var/lib/proxy-gateway-fr/relay-cache.csv` : instantané des derniers relais validés (512 au maximum, 24 h). Au démarrage, ils sont retestés avant toute utilisation, en parallèle de la récupération des sources. Un changement de sélection des fournisseurs ignore cet instantané.
@@ -136,7 +145,7 @@ Le premier scan peut prendre un moment. `502` signifie qu’aucun relais utilisa
 
 ### API d’administration
 
-Sur chacun des ports, sous `/_gateway`. Les commandes `proxies`, `status`, `rotate` et `use` concernent le mode du port interrogé. Les bannissements et les scans s’appliquent au pool commun. Les relais renvoyés incluent `country`, `type`, `asn`, `operator` et `ptr`. `status` indique aussi le profil `region` et les codes `countries` autorisés. Exemple en root sur le serveur, avec les paramètres par défaut :
+Sur chacun des ports, sous `/_gateway`. Les commandes `proxies`, `status`, `rotate` et `use` concernent le mode du port interrogé. Les bannissements et les scans s’appliquent au pool commun. Les relais renvoyés incluent `country`, `type`, `classification_evidence`, `asn`, `operator` et `ptr`. `status` indique aussi le profil `region` et les codes `countries` autorisés. Exemple en root sur le serveur, avec les paramètres par défaut :
 
 ```sh
 . /etc/proxy-gateway-fr.env
@@ -176,6 +185,8 @@ scrape_configs:
 | `gateway_region_info` | Profil géographique actif |
 | `gateway_pool_relays_by_country` / `gateway_pool_exit_ips_by_country` | Relais et IP distinctes par code pays ISO (`country`) |
 | `gateway_tunnels_active` | Tunnels HTTPS ouverts |
+| `gateway_pool_relays_by_country_type` / `gateway_pool_exit_ips_by_country_type` | Relais et IP distinctes par pays et type |
+| `gateway_pool_classification_evidence_ips` | IP distinctes par pays et justification de leur classification |
 | `gateway_pool_relays_by_type` / `gateway_pool_exit_ips_by_type` | Relais et IP distinctes par `type` |
 | `gateway_pool_available_relays_by_mode` / `gateway_tunnels_active_by_mode` | Relais éligibles et tunnels par `mode` |
 | `gateway_connect_requests_by_mode_total` / `gateway_connect_duration_by_mode_seconds` | Résultats et latence par mode |

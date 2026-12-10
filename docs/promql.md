@@ -17,12 +17,16 @@ Les exemples supposent une seule passerelle scrutée sur son port principal. Si 
 | IP distinctes validées par type | `sum by (type) (gateway_pool_exit_ips_by_type)` | Time series / `{{type}}` |
 | Relais disponibles par port/mode | `sum by (mode) (gateway_pool_available_relays_by_mode)` | Bar gauge / `{{mode}}` |
 | Relais validés par pays | `sum by (country) (gateway_pool_relays_by_country)` | Bar gauge / `{{country}}` |
+| IP françaises par type | `sum by (type) (gateway_pool_exit_ips_by_country_type{country="FR"})` | Bar gauge / `{{type}}` |
+| Justification des classifications françaises | `sum by (evidence) (gateway_pool_classification_evidence_ips{country="FR"})` | Bar gauge / `{{evidence}}` |
 | IP distinctes validées par pays | `sum by (country) (gateway_pool_exit_ips_by_country)` | Geomap / `{{country}}` |
 | Tunnels ouverts par mode | `sum by (mode) (gateway_tunnels_active_by_mode)` | Time series / `{{mode}}` |
 | IP en attente de classification | `gateway_classification_pending_ips` | Stat |
 | Bannissements actifs | `gateway_bans_active` | Stat |
 
 Les métriques `*_by_type` et `*_by_country` comptent le pool validé (avant exclusion des relais bannis ou écartés du routage). Les modes spécialisés sont inclus dans `all` : ne pas additionner leurs valeurs pour calculer le total.
+
+Les preuves `asn_ptr` et `asn_access` distinguent les IP résidentielles selon une correspondance ASN/PTR ou une inférence ASN. `pending` indique une IP en attente de classification ; `asn_unavailable`, `ptr_missing` et `unmatched` permettent d’expliquer les `unknown`.
 
 **Recherche et tests**
 

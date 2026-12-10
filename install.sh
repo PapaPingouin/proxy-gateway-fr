@@ -182,32 +182,52 @@ for key, (label, default, _) in runpy.run_path(sys.argv[1])["SOURCE_PROVIDERS"].
     print(key, label, "yes" if default else "no", sep="|")
 PY
 sources=
-while IFS='|' read -r key label default; do
-    if [ "$saved_sources" = yes ]; then
-        case ",$previous_sources," in
-            *,"$key",*) default=yes ;;
-            *) default=no ;;
-        esac
-    fi
-    if [ "$default" = yes ]; then
-        choices="O/n"
-    else
-        choices="o/N"
-    fi
+all_sources=yes
+if [ "$interactive" = yes ]; then
     while :; do
-        prompt "Activer la source $label [$choices] : "
+        prompt "Activer toutes les sources de proxys (y compris les facultatives) ? [O/n] : "
         case "$answer" in
-            "") selected=$default ;;
-            o|O|oui|OUI|y|Y|yes|YES) selected=yes ;;
-            n|N|non|NON|no|NO) selected=no ;;
-            *) printf 'Réponds o ou n.\n' >&3; continue ;;
+            ""|o|O|oui|OUI|y|Y|yes|YES) all_sources=yes; break ;;
+            n|N|non|NON|no|NO) all_sources=no; break ;;
+            *) printf 'Réponds o ou n.\n' >&3 ;;
         esac
-        break
     done
-    if [ "$selected" = yes ]; then
+elif [ "$saved_sources" = yes ]; then
+    # Sans terminal, conserve les choix déjà enregistrés.
+    all_sources=no
+fi
+if [ "$all_sources" = yes ]; then
+    while IFS='|' read -r key label default; do
         sources=${sources:+$sources,}$key
-    fi
-done < "$stage/sources"
+    done < "$stage/sources"
+else
+    while IFS='|' read -r key label default; do
+        if [ "$saved_sources" = yes ]; then
+            case ",$previous_sources," in
+                *,"$key",*) default=yes ;;
+                *) default=no ;;
+            esac
+        fi
+        if [ "$default" = yes ]; then
+            choices="O/n"
+        else
+            choices="o/N"
+        fi
+        while :; do
+            prompt "Activer la source $label [$choices] : "
+            case "$answer" in
+                "") selected=$default ;;
+                o|O|oui|OUI|y|Y|yes|YES) selected=yes ;;
+                n|N|non|NON|no|NO) selected=no ;;
+                *) printf 'Réponds o ou n.\n' >&3; continue ;;
+            esac
+            break
+        done
+        if [ "$selected" = yes ]; then
+            sources=${sources:+$sources,}$key
+        fi
+    done < "$stage/sources"
+fi
 
 reset_cache=no
 case "${GATEWAY_RESET_CACHE:-0}" in

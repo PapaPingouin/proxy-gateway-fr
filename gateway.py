@@ -704,6 +704,28 @@ EU_ACCESS_PTR = {
     "3320": [r"^p[0-9a-f]+\.dip0\.t-ipconnect\.de$"],
     "3352": [r"^[0-9]+\.red-[0-9-]+\.dynamicip\.rima-tde\.net$"],
 }
+# ASN d'opérateurs d'accès à confirmer sur l'IP de sortie, jamais sur le relais.
+# Les réseaux mixtes peuvent héberger des entreprises : l'inférence reste indicative.
+EXTRA_ACCESS_ASNS = {
+    "51207",  # Free Mobile
+    "5432", "6848",  # Proximus, Telenet
+    "1136",  # KPN
+    "3209", "3269", "5607", "3303",  # Vodafone DE, TIM, Sky, Swisscom
+    "2119", "3292", "6661", "6758", "6752",  # Telenor, TDC, POST, Monaco, Andorra
+}
+ACCESS_HINT = re.compile(
+    r"(?:^|[.\-_])(?:abo|subs|dyn(?:amic)?(?:ip)?|a?dsl|vdsl|pool|cust(?:omer)?|"
+    r"broadband|cable|ftth|fttp|ppp|mobile|access|residential)(?:[.\-_0-9]|$)", re.I
+)
+NON_ACCESS_HINT = re.compile(
+    r"(?:^|[.\-_])(?:vps|servers?|hosting|cloud|compute|dedicated|colo|business|"
+    r"enterprise|corp|routers?|gateway|gw|core|backbone|dns|mail|static)(?:[.\-_0-9]|$)", re.I
+)
+RESIDENTIAL_POLICY = os.getenv("GATEWAY_RESIDENTIAL_POLICY", "isp").strip().lower()
+if RESIDENTIAL_POLICY not in ("strict", "isp"):
+    raise SystemExit("GATEWAY_RESIDENTIAL_POLICY doit être strict ou isp")
+CLASSIFICATION_EVIDENCE = ("asn_ptr", "asn_access", "cloud_asn", "cloud_ptr",
+                           "pending", "asn_unavailable", "ptr_missing", "unmatched")
 CACHE_TTL = 7 * 86400
 UNKNOWN_TTL = 3600
 CACHE_MAX = 5000
@@ -822,6 +844,10 @@ class Classifier:
         if CLASSIFICATION_FILE.is_file():
             with CLASSIFICATION_FILE.open(encoding="utf-8") as stream:
                 self.rules = json.load(stream)
+        # La politique ISP est appliquée aux observations ASN/PTR en cache,
+        # sans modifier leur signature de classification stricte.
+        access_override = self.rules.get("access_asns")
+        self.rules = {key: value for key, value in self.rules.items() if key != "access_asns"}
         # Classification indépendante de la région : c'est la même IP de sortie.
         legacy_signature = hashlib.sha256(json.dumps(self.rules, sort_keys=True).encode()).hexdigest()[:16]
         changed_asns = EU_ACCESS_PTR.keys() - self.rules["access_ptr"].keys()
@@ -830,6 +856,9 @@ class Classifier:
         self.access_ptr = {str(asn): [re.compile(pattern, re.I) for pattern in patterns]
                            for asn, patterns in self.rules["access_ptr"].items()}
         self.cloud_ptr = [re.compile(pattern, re.I) for pattern in self.rules["cloud_ptr"]]
+        self.access_asns = ({str(asn) for asn in access_override} if access_override is not None else
+                            (EXTRA_ACCESS_ASNS | self.access_ptr.keys()) -
+                            {asn for asn, patterns in self.access_ptr.items() if not patterns})
         self.signature = hashlib.sha256(json.dumps(self.rules, sort_keys=True).encode()).hexdigest()[:16]
         self.ips = CsvCache(CACHE_DIR / "ip-cache.csv",
                             ("ip", "asn", "operator", "ptr", "type", "expires", "rules"),
@@ -840,11 +869,36 @@ class Classifier:
         self.api_calls = 0
         self.totals = Counter()
 
+    def inferred_access(self, row):
+        asn, ptr = row["asn"], row["ptr"]
+        return (RESIDENTIAL_POLICY == "isp" and asn in self.access_asns and asn not in self.cloud_asns
+                and not NON_ACCESS_HINT.search(ptr) and not any(pattern.search(ptr) for pattern in self.cloud_ptr)
+                and (not ptr or ACCESS_HINT.search(ptr) is not None))
+
     def info(self, ip):
-        return self.ips.get(ip) or {}
+        row = self.ips.get(ip)
+        if row is None:
+            return {}
+        if row["type"] == "unknown" and self.inferred_access(row):
+            return {**row, "type": "residential"}
+        return row
 
     def kind(self, ip):
         return self.info(ip).get("type", "unknown")
+
+    def evidence(self, ip):
+        row = self.ips.get(ip)
+        if row is None:
+            return "pending"
+        if row["type"] == "residential":
+            return "asn_ptr"
+        if row["type"] == "cloud":
+            return "cloud_asn" if row["asn"] in self.cloud_asns else "cloud_ptr"
+        if self.inferred_access(row):
+            return "asn_access"
+        if not row["asn"]:
+            return "asn_unavailable"
+        return "ptr_missing" if not row["ptr"] else "unmatched"
 
     def prefix_info(self, ip):
         address = ipaddress.ip_address(ip)
@@ -908,8 +962,9 @@ class Classifier:
         ttl = UNKNOWN_TTL if kind == "unknown" else CACHE_TTL
         self.ips.put({"ip": ip, "asn": asn, "operator": operator, "ptr": ptr,
                       "type": kind, "expires": str(int(time.time() + ttl)), "rules": self.signature})
-        self.totals[kind] += 1
-        self.log(f"[CLASSIFICATION] {ip} AS{asn or '?'} {kind}")
+        effective_kind = self.kind(ip)
+        self.totals[effective_kind] += 1
+        self.log(f"[CLASSIFICATION] {ip} AS{asn or '?'} {effective_kind} ({self.evidence(ip)})")
 
     async def run(self, gateway):
         next_purge = 0
@@ -1008,6 +1063,7 @@ class Gateway:
         duration = self.latencies.get(relay)
         info = self.classifier.info(ip)
         return {"relay": str(relay), "exit_ip": ip, "country": self.relay_countries.get(relay), "type": info.get("type", "unknown"),
+                "classification_evidence": self.classifier.evidence(ip),
                 "asn": info.get("asn") or None, "operator": info.get("operator") or None,
                 "ptr": info.get("ptr") or None, "latency_ms": round(duration * 1000, 1) if duration is not None else None}
 
@@ -1050,6 +1106,28 @@ class Gateway:
         ):
             family(name, "gauge", help_text, [(f'{{type="{kind}"}}', count(kind))
                    for kind in ("residential", "cloud", "unknown")])
+        country_ip_types = {}
+        country_relay_types = Counter()
+        country_evidence = {}
+        for relay, ip in self.live.items():
+            country = self.relay_countries.get(relay)
+            kind = self.classifier.kind(ip)
+            evidence = self.classifier.evidence(ip)
+            country_relay_types[country, kind] += 1
+            country_ip_types.setdefault((country, kind), set()).add(ip)
+            country_evidence.setdefault((country, evidence), set()).add(ip)
+        for name, description, values in (
+            ("pool_relays_by_country_type", "Validated relays by country and classification.",
+             lambda country, kind: country_relay_types[country, kind]),
+            ("pool_exit_ips_by_country_type", "Distinct validated exit IP addresses by country and classification.",
+             lambda country, kind: len(country_ip_types.get((country, kind), ()))),
+        ):
+            family(name, "gauge", description,
+                   [(f'{{country="{country}",type="{kind}"}}', values(country, kind))
+                    for country in ALLOWED_COUNTRIES for kind in ("residential", "cloud", "unknown")])
+        family("pool_classification_evidence_ips", "gauge", "Distinct validated exit IPs by country and classification evidence.",
+               [(f'{{country="{country}",evidence="{evidence}"}}', len(country_evidence.get((country, evidence), ())))
+                for country in ALLOWED_COUNTRIES for evidence in CLASSIFICATION_EVIDENCE])
         gauge("classification_pending_ips", "Distinct validated exit IP addresses awaiting classification.",
               sum(not self.classifier.info(ip) for ip in set(self.live.values())))
         family("classification_total", "counter", "Completed exit IP classifications.",
@@ -1366,7 +1444,20 @@ class Gateway:
         # Réserve une fraction des sondes aux adresses déjà reconnues résidentielles.
         # Le test HTTPS demeure obligatoire : l'adresse du relais n'est qu'un indice.
         preferred = [relay for relay in new if self.classifier.kind(relay.host) == "residential"]
-        prioritized = list(dict.fromkeys([*preferred[:MAX_NEW_PROBES_PER_SCAN // 4], *new]))
+        priority = preferred[:MAX_NEW_PROBES_PER_SCAN // 4]
+        if REGION == "EU":
+            french_hints = {relay for name, batch in feeds if name.endswith(" FR") for relay in batch}
+
+            def french_candidate(relay):
+                return (relay in french_hints or (self.geoip is not None and
+                        self.geoip.country(ipaddress.ip_address(relay.host)) == "FR"))
+
+            # Jusqu'à la moitié des nouvelles sondes pour des candidats FR
+            # (sans empêcher les autres pays de bénéficier du reste du budget).
+            reserved = max(0, MAX_NEW_PROBES_PER_SCAN // 2 - sum(map(french_candidate, priority)))
+            already = set(priority)
+            priority.extend([relay for relay in new if relay not in already and french_candidate(relay)][:reserved])
+        prioritized = list(dict.fromkeys([*priority, *new]))
         candidates = dict.fromkeys([*self.live, *prioritized[:MAX_NEW_PROBES_PER_SCAN]])
         self.state = "tests"
         probes = [relay for relay in candidates if relay not in restored]
@@ -1417,6 +1508,9 @@ class Gateway:
             for kind in ("residential", "cloud"):
                 eligible = [relay for relay in ranked if self.classifier.kind(healthy[relay]) == kind]
                 kept.update(dict.fromkeys(eligible[:MAX_POOL_RELAYS // 4]))
+            if REGION == "EU":
+                french = [relay for relay in ranked if self.relay_countries.get(relay) == "FR"]
+                kept.update(dict.fromkeys(french[:MAX_POOL_RELAYS // 4]))
             kept.update(dict.fromkeys(ranked))
             healthy = {relay: healthy[relay] for relay in list(kept)[:MAX_POOL_RELAYS]}
         self.live = healthy
