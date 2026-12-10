@@ -20,7 +20,7 @@ Sur Alpine vierge, utilise `sh` si Bash est absent. Si le téléchargement HTTPS
 wget -qO- https://raw.githubusercontent.com/PapaPingouin/proxy-gateway-fr/main/install.sh | sh
 ```
 
-L’installateur demande l’adresse d’écoute et le port (par défaut **`0.0.0.0:8888`**, ports 1024 à 65535), puis le jeton API. Entrée génère un jeton aléatoire sur une première installation. Il démarre le service **`gateway`**, l’active au démarrage et vérifie que l’API répond. OpenRC ou systemd relance le processus après une sortie inattendue. Relance la même commande pour mettre à jour le script et conserver les réglages proposés, ou saisis `random` à l’invite du jeton pour le remplacer.
+L’installateur demande l’adresse d’écoute et les trois ports (par défaut **`0.0.0.0`** sur 8887, 8888 et 8889, ports 1024 à 65535), puis le jeton API. Entrée génère un jeton aléatoire sur une première installation. Il démarre le service **`gateway`**, l’active au démarrage et vérifie que l’API répond. OpenRC ou systemd relance le processus après une sortie inattendue. Relance la même commande pour mettre à jour le script et conserver les réglages proposés, ou saisis `random` à l’invite du jeton pour le remplacer.
 
 | Action | Alpine | Debian |
 |---|---|---|
@@ -29,6 +29,30 @@ L’installateur demande l’adresse d’écoute et le port (par défaut **`0.0.
 | Logs | Syslog, tag `gateway` | `journalctl -u gateway -f` |
 
 La configuration et le jeton sont dans `/etc/proxy-gateway-fr.env`, lisible par root. Si le pare-feu du LXC filtre les connexions entrantes, autorise le port depuis les clients prévus. Le tunnel `CONNECT` est accessible sans jeton. L’API exige le jeton après installation. Garde le port sur un réseau de confiance et utilise un tunnel SSH pour administrer à distance depuis un réseau non fiable.
+
+## Modes de routage et classification
+
+Une seule passerelle entretient un pool commun. Chaque port dispose de son propre relais actif, de son affinité de 10 minutes et de sa rotation.
+
+| Port par défaut | Mode | IP admissibles |
+|---:|---|---|
+| 8887 | `residential` | IP d’accès résidentiel présumé |
+| 8888 | `all` | Toutes les IP françaises validées, y compris `unknown` |
+| 8889 | `cloud` | IP cloud / datacenter présumées |
+
+Une IP provisoirement non classée reste utilisable sur le port `all`. Un port spécialisé renvoie `502` lorsqu’aucun relais du type demandé ne répond. La classification est indicative : un ASN ou un nom DNS ne prouve pas la nature exacte de l’abonnement.
+
+La classification s’effectue uniquement sur l’IP de sortie française validée, en arrière-plan avec un seul worker. [RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info) fournit le préfixe et l’ASN ; AS Overview fournit le nom de l’opérateur. Les résultats ASN sont réutilisés par CIDR. Les ASN d’hébergement connus suffisent pour le mode cloud ; les ASN d’accès sont croisés avec des motifs reverse DNS (Orange/Sosh, Free, SFR/RED, Numericable, Bouygues/B&You). Pour un ASN inconnu des règles, un PTR cloud connu est aussi confirmé par résolution directe avant de classer l’IP.
+
+**Fichiers et réglages :**
+
+- `/opt/gateway/classification.json` : ASN et regex modifiables, initialisés à l’installation. Redémarre le service après modification ; les classifications précédentes sont alors recalculées si les règles ont changé.
+- `/var/lib/proxy-gateway-fr/asn-cache.csv` : préfixe, ASN, opérateur et expiration.
+- `/var/lib/proxy-gateway-fr/ip-cache.csv` : IP, ASN, opérateur, PTR, type, expiration et signature des règles.
+
+Les caches sont chargés en mémoire, complétés par ajout en fin de fichier puis compactés chaque jour et au démarrage. La dernière entrée valide prévaut. Durée de vie : 7 jours, ou 1 heure pour `unknown`. Chaque cache est limité à 5 000 entrées, avec un maximum de 900 requêtes RIPEstat par jour de fonctionnement du processus. Aucun accès réseau ni disque n’est requis sur le chemin normal du routage pour la classification.
+
+Les trois ports sont configurables dans `/etc/proxy-gateway-fr.env` (`GATEWAY_PORT`, `GATEWAY_RESIDENTIAL_PORT`, `GATEWAY_CLOUD_PORT`). La valeur `0` désactive un port spécialisé. Si les deux ports spécialisés sont désactivés, le worker de classification est arrêté. En lancement manuel, les deux ports secondaires valent par défaut le port principal moins/plus un ; les CSV sont dans `.gateway-cache/` à côté du script (`GATEWAY_CACHE_DIR` permet de modifier le répertoire).
 
 ## Utilisation
 
@@ -42,7 +66,7 @@ Le premier scan peut prendre un moment. `502` signifie qu’aucun relais utilisa
 
 ### API d’administration
 
-Même port que le proxy, sous `/_gateway`. Exemple en root sur le serveur, avec les paramètres par défaut :
+Sur chacun des ports, sous `/_gateway`. Les commandes `proxies`, `status`, `rotate` et `use` concernent le mode du port interrogé. Les bannissements et les scans s’appliquent au pool commun. Les relais renvoyés incluent `type`, `asn`, `operator` et `ptr`. Exemple en root sur le serveur, avec les paramètres par défaut :
 
 ```sh
 . /etc/proxy-gateway-fr.env
@@ -66,7 +90,7 @@ Copie la valeur exacte de `relay` renvoyée par `/proxies`. Les changements conc
 
 ## Monitoring Prometheus
 
-L’endpoint `GET /metrics` répond sur le même port que le proxy, sans jeton API et sans dépendance Python supplémentaire. `/_gateway/metrics` est aussi disponible. Les métriques sont agrégées et ne contiennent aucune IP de relais, destination ni jeton. Les autres routes d’administration gardent leur authentification.
+L’endpoint `GET /metrics` répond sur le même port que le proxy, sans jeton API et sans dépendance Python supplémentaire. `/_gateway/metrics` est aussi disponible. Les métriques sont agrégées et ne contiennent aucune IP de relais, destination ni jeton. Les autres routes d’administration gardent leur authentification. Un seul scrape sur le port principal suffit, car chaque port expose les mêmes métriques globales.
 
 ```yaml
 scrape_configs:
@@ -80,6 +104,10 @@ scrape_configs:
 | Métrique | Information |
 |---|---|
 | `gateway_tunnels_active` | Tunnels HTTPS ouverts |
+| `gateway_pool_relays_by_type` / `gateway_pool_exit_ips_by_type` | Relais et IP distinctes par `type` |
+| `gateway_pool_available_relays_by_mode` / `gateway_tunnels_active_by_mode` | Relais éligibles et tunnels par `mode` |
+| `gateway_connect_requests_by_mode_total` / `gateway_connect_duration_by_mode_seconds` | Résultats et latence par mode |
+| `gateway_classification_total` / `gateway_relay_selections_by_mode_total` | Classifications et sélections cumulées |
 | `gateway_pool_available_relays` / `gateway_pool_exit_ips` | Relais utilisables et IP de sortie distinctes |
 | `gateway_connect_requests_total{status="200"}` / `status="502"` | Connexions réussies et échecs de routage |
 | `gateway_connect_duration_seconds` | Histogramme du délai total d’ouverture d’un tunnel |

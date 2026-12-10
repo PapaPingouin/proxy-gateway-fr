@@ -3,6 +3,7 @@
 import asyncio
 import csv
 import gzip
+import hashlib
 import hmac
 import io
 import ipaddress
@@ -11,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import ssl
 import struct
 import sys
@@ -18,13 +20,23 @@ import time
 import urllib.request
 from bisect import bisect_left, bisect_right
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from http import HTTPStatus
-from urllib.parse import urlsplit
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit
 
 LISTEN_HOST = os.getenv("GATEWAY_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.getenv("GATEWAY_PORT", "8888"))
+LISTEN_PORTS = {
+    "all": LISTEN_PORT,
+    "residential": int(os.getenv("GATEWAY_RESIDENTIAL_PORT", str(max(0, LISTEN_PORT - 1)))),
+    "cloud": int(os.getenv("GATEWAY_CLOUD_PORT", str(LISTEN_PORT + 1 if LISTEN_PORT < 65535 else 0))),
+}
+CACHE_DIR = Path(os.getenv("GATEWAY_CACHE_DIR", str(Path(__file__).resolve().with_name(".gateway-cache"))))
+CLASSIFICATION_FILE = Path(os.getenv("GATEWAY_CLASSIFICATION_FILE",
+                                    str(Path(__file__).resolve().with_name("classification.json"))))
 ADMIN_PREFIX = b"/_gateway/"
 ADMIN_TOKEN = os.getenv("GATEWAY_ADMIN_TOKEN", "").encode("utf-8")
 MAX_ADMIN_BODY = 4096
@@ -427,6 +439,248 @@ async def probe_relay(relay, tls_context):
             writer.close()
 
 
+# Classification indicative : les ASN d'accès exigent également un PTR d'abonné.
+DEFAULT_CLASSIFICATION = {
+    "cloud_asns": [16276, 12876, 16509, 14618, 8075, 396982,
+                   24940, 14061, 51167, 20473],
+    "access_ptr": {
+        "3215": [r"\.abo\.wanadoo\.fr$"],
+        "12322": [r"\.subs\.proxad\.net$"],
+        "15557": [r"\.rev\.sfr\.net$"],
+        "21502": [r"\.rev\.numericable\.fr$"],
+        "5410": [r"\.abo\.bbox\.fr$"],
+    },
+    "cloud_ptr": [r"\.(?:ovh\.net|scaleway\.com|online\.net|amazonaws\.com|"
+                  r"googleusercontent\.com|cloudapp\.azure\.com|your-server\.de|"
+                  r"digitalocean\.com|vultr\.com|contaboserver\.net)$"],
+}
+CACHE_TTL = 7 * 86400
+UNKNOWN_TTL = 3600
+CACHE_MAX = 5000
+RIPE_DAILY_LIMIT = 900
+
+
+class CsvCache:
+    def __init__(self, path, columns, log, signature=None):
+        self.path = path
+        self.columns = columns
+        self.log = log
+        self.signature = signature
+        self.entries = OrderedDict()
+        try:
+            with path.open(encoding="utf-8", newline="") as stream:
+                for row in csv.DictReader(stream):
+                    try:
+                        self.remember(row)
+                    except (TypeError, ValueError, KeyError):
+                        continue
+        except FileNotFoundError:
+            pass
+        except (OSError, csv.Error, UnicodeError) as error:
+            log(f"[CLASSIFICATION] Lecture {path.name}: {error}")
+
+    def remember(self, row):
+        row = {name: row[name] for name in self.columns}
+        if self.signature is not None and row["rules"] != self.signature:
+            return
+        key = row[self.columns[0]]
+        if self.columns[0] == "ip":
+            key = str(ipaddress.ip_address(key))
+            if row["type"] not in ("residential", "cloud", "unknown"):
+                raise ValueError("classification invalide")
+        else:
+            key = str(ipaddress.ip_network(key))
+        expires = float(row["expires"])
+        if not math.isfinite(expires):
+            raise ValueError("expiration invalide")
+        self.entries.pop(key, None)
+        if expires > time.time():
+            self.entries[key] = row
+            if len(self.entries) > CACHE_MAX:
+                self.entries.popitem(last=False)
+
+    def get(self, key):
+        row = self.entries.get(key)
+        if row and float(row["expires"]) > time.time():
+            return row
+        return None
+
+    def put(self, row):
+        self.remember(row)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            empty = not self.path.exists() or self.path.stat().st_size == 0
+            with self.path.open("a", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=self.columns)
+                if empty:
+                    writer.writeheader()
+                writer.writerow(row)
+        except OSError as error:
+            self.log(f"[CLASSIFICATION] Écriture {self.path.name}: {error}")
+
+    def compact(self):
+        now = time.time()
+        self.entries = OrderedDict((key, row) for key, row in self.entries.items()
+                                   if float(row["expires"]) > now)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(".tmp")
+            with temporary.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=self.columns)
+                writer.writeheader()
+                writer.writerows(self.entries.values())
+            temporary.replace(self.path)
+        except OSError as error:
+            self.log(f"[CLASSIFICATION] Purge {self.path.name}: {error}")
+
+
+def fetch_ripe(endpoint, resource):
+    query = urlencode({"resource": resource})
+    with open_url(f"https://stat.ripe.net/data/{endpoint}/data.json?{query}") as response:
+        result = json.loads(response.read(256 * 1024))
+    if not isinstance(result, dict) or result.get("status") != "ok" or not isinstance(result.get("data"), dict):
+        raise ValueError("Réponse RIPEstat invalide")
+    return result["data"]
+
+
+def reverse_dns(ip):
+    try:
+        name = socket.gethostbyaddr(ip)[0].lower().rstrip(".")
+        return name
+    except OSError:
+        return ""
+
+
+def forward_confirms(name, ip):
+    try:
+        return any(ipaddress.ip_address(item[4][0]) == ipaddress.ip_address(ip)
+                   for item in socket.getaddrinfo(name, None))
+    except (OSError, ValueError):
+        return False
+
+
+class Classifier:
+    def __init__(self, log):
+        self.log = log
+        self.rules = DEFAULT_CLASSIFICATION
+        if CLASSIFICATION_FILE.is_file():
+            with CLASSIFICATION_FILE.open(encoding="utf-8") as stream:
+                self.rules = json.load(stream)
+        self.cloud_asns = {str(asn) for asn in self.rules["cloud_asns"]}
+        self.access_ptr = {str(asn): [re.compile(pattern, re.I) for pattern in patterns]
+                           for asn, patterns in self.rules["access_ptr"].items()}
+        self.cloud_ptr = [re.compile(pattern, re.I) for pattern in self.rules["cloud_ptr"]]
+        self.signature = hashlib.sha256(json.dumps(self.rules, sort_keys=True).encode()).hexdigest()[:16]
+        self.ips = CsvCache(CACHE_DIR / "ip-cache.csv",
+                            ("ip", "asn", "operator", "ptr", "type", "expires", "rules"),
+                            log, self.signature)
+        self.asns = CsvCache(CACHE_DIR / "asn-cache.csv",
+                             ("prefix", "asn", "operator", "expires"), log)
+        self.day = None
+        self.api_calls = 0
+        self.totals = Counter()
+
+    def info(self, ip):
+        return self.ips.get(ip) or {}
+
+    def kind(self, ip):
+        return self.info(ip).get("type", "unknown")
+
+    def prefix_info(self, ip):
+        address = ipaddress.ip_address(ip)
+        # Recherche du préfixe le plus spécifique, sans scanner les plages.
+        for length in range(address.max_prefixlen, -1, -1):
+            network = ipaddress.ip_network((address, length), strict=False)
+            row = self.asns.get(str(network))
+            if row:
+                return row
+        return None
+
+    async def ripe(self, endpoint, resource):
+        today = date.today()
+        if today != self.day:
+            self.day = today
+            self.api_calls = 0
+        if self.api_calls >= RIPE_DAILY_LIMIT:
+            raise OSError("Quota quotidien RIPEstat atteint")
+        self.api_calls += 1
+        return await asyncio.to_thread(fetch_ripe, endpoint, resource)
+
+    async def resolve(self, ip):
+        if self.ips.get(ip):
+            return
+        asn = operator = ptr = ""
+        kind = "unknown"
+        try:
+            row = self.prefix_info(ip)
+            if row is None:
+                info = await self.ripe("network-info", ip)
+                origins = {str(value) for value in info.get("asns", [])}
+                network = ipaddress.ip_network(info["prefix"])
+                if len(origins) != 1 or ipaddress.ip_address(ip) not in network:
+                    raise ValueError("Origine ASN ambiguë")
+                asn = origins.pop()
+                if not asn.isdecimal():
+                    raise ValueError("ASN invalide")
+                # Réutilise le nom de l'opérateur pour les autres préfixes du même réseau.
+                operator = next((entry["operator"] for entry in self.asns.entries.values()
+                                 if entry["asn"] == asn and float(entry["expires"]) > time.time()), "")
+                if not operator:
+                    try:
+                        operator = str((await self.ripe("as-overview", "AS" + asn)).get("holder") or "")
+                    except (OSError, ValueError, TypeError, KeyError):
+                        pass
+                row = {"prefix": str(network), "asn": asn, "operator": operator,
+                       "expires": str(int(time.time() + CACHE_TTL))}
+                self.asns.put(row)
+            asn, operator = row["asn"], row["operator"]
+            if asn in self.cloud_asns:
+                kind = "cloud"
+            else:
+                ptr = await asyncio.to_thread(reverse_dns, ip)
+                if any(pattern.search(ptr) for pattern in self.access_ptr.get(asn, ())):
+                    kind = "residential"
+                elif (asn not in self.access_ptr and any(pattern.search(ptr) for pattern in self.cloud_ptr)
+                      and await asyncio.to_thread(forward_confirms, ptr, ip)):
+                    kind = "cloud"
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        ttl = UNKNOWN_TTL if kind == "unknown" else CACHE_TTL
+        self.ips.put({"ip": ip, "asn": asn, "operator": operator, "ptr": ptr,
+                      "type": kind, "expires": str(int(time.time() + ttl)), "rules": self.signature})
+        self.totals[kind] += 1
+        self.log(f"[CLASSIFICATION] {ip} AS{asn or '?'} {kind}")
+
+    async def run(self, gateway):
+        next_purge = 0
+        while True:
+            if time.monotonic() >= next_purge:
+                self.ips.compact()
+                self.asns.compact()
+                next_purge = time.monotonic() + 86400
+            pending = {ip for ip in gateway.live.values() if not self.ips.get(ip)}
+            if not pending:
+                await asyncio.sleep(10)
+                continue
+            # Un seul worker ; aucune requête réseau sur le chemin CONNECT.
+            for ip in sorted(pending):
+                if ip in gateway.live.values():
+                    await self.resolve(ip)
+                await asyncio.sleep(0.25)
+
+
+@dataclass
+class RoutingState:
+    current: tuple | None = None
+    expires: float = 0
+    forced_from: str | None = None
+    routing_revision: int = 0
+    last_used: dict = field(default_factory=dict)
+    selections: int = 0
+    active_tunnels: int = 0
+    connect_duration: dict = field(default_factory=lambda: {200: DurationHistogram(), 502: DurationHistogram()})
+
+
 class Gateway:
     def __init__(self):
         self.console = Console()
@@ -444,14 +698,11 @@ class Gateway:
         self.scan_completed_at = 0
         self.scan_duration = 0
         self.latencies = {}
-        self.last_used = {}
+        self.routes = {mode: RoutingState() for mode in LISTEN_PORTS}
+        self.classifier = Classifier(self.console.log)
         self.recent_failures = OrderedDict()
         self.bans = {}
-        self.forced_from = None
-        self.routing_revision = 0
         self.refresh_requested = asyncio.Event()
-        self.current = None
-        self.expires = 0
         self.tls_context = ssl.create_default_context()
         self.sources_done = 0
         self.cycle = 0
@@ -469,9 +720,12 @@ class Gateway:
         previous = self.latencies.get(relay, duration)
         self.latencies[relay] = 0.60 * duration + 0.40 * previous
 
-    def route_allowed(self, relay, ip):
+    def matches_mode(self, ip, mode):
+        return mode == "all" or self.classifier.kind(ip) == mode
+
+    def route_allowed(self, relay, ip, mode="all"):
         return (self.live.get(relay) == ip and self.bans.get(relay, 0) <= time.monotonic()
-                and ip != self.forced_from)
+                and self.matches_mode(ip, mode) and ip != self.routes[mode].forced_from)
 
     def active_bans(self, now):
         self.bans = {relay: until for relay, until in self.bans.items() if until > now}
@@ -479,8 +733,10 @@ class Gateway:
 
     def describe_relay(self, relay, ip):
         duration = self.latencies.get(relay)
-        return {"relay": str(relay), "exit_ip": ip,
-                "latency_ms": round(duration * 1000, 1) if duration is not None else None}
+        info = self.classifier.info(ip)
+        return {"relay": str(relay), "exit_ip": ip, "type": info.get("type", "unknown"),
+                "asn": info.get("asn") or None, "operator": info.get("operator") or None,
+                "ptr": info.get("ptr") or None, "latency_ms": round(duration * 1000, 1) if duration is not None else None}
 
     def metrics(self):
         """Export Prometheus agrégé, à cardinalité fixe, sans IP ni destination."""
@@ -504,6 +760,30 @@ class Gateway:
         gauge("pool_relays", "Validated relays before routing exclusions.", len(self.live))
         gauge("pool_available_relays", "Validated relays eligible for new tunnels.", len(available))
         gauge("pool_exit_ips", "Distinct eligible exit IP addresses.", len(set(available.values())))
+        for name, help_text, count in (
+            ("pool_relays_by_type", "Validated relays by classification.",
+             lambda kind: sum(self.classifier.kind(ip) == kind for ip in self.live.values())),
+            ("pool_exit_ips_by_type", "Distinct validated exit IP addresses by classification.",
+             lambda kind: len({ip for ip in self.live.values() if self.classifier.kind(ip) == kind})),
+        ):
+            family(name, "gauge", help_text, [(f'{{type="{kind}"}}', count(kind))
+                   for kind in ("residential", "cloud", "unknown")])
+        family("classification_total", "counter", "Completed exit IP classifications.",
+               [(f'{{type="{kind}"}}', self.classifier.totals[kind])
+                for kind in ("residential", "cloud", "unknown")])
+        for name, kind, help_text, value in (
+            ("pool_available_relays_by_mode", "gauge", "Eligible relays per listening mode.",
+             lambda mode, route: sum(self.route_allowed(relay, ip, mode) for relay, ip in self.live.items())),
+            ("tunnels_active_by_mode", "gauge", "Active tunnels per listening mode.",
+             lambda mode, route: route.active_tunnels),
+            ("relay_selections_by_mode_total", "counter", "Relay selections per listening mode.",
+             lambda mode, route: route.selections),
+        ):
+            family(name, kind, help_text, [(f'{{mode="{mode}"}}', value(mode, route))
+                   for mode, route in self.routes.items()])
+        family("connect_requests_by_mode_total", "counter", "Routed CONNECT requests by listening mode and outcome.",
+               [(f'{{mode="{mode}",status="{code}"}}', sum(hist.buckets))
+                for mode, route in self.routes.items() for code, hist in route.connect_duration.items()])
         family("pool_relays_by_protocol", "gauge", "Eligible relays per protocol.",
                [(f'{{protocol="{protocol}"}}', sum(relay.protocol == protocol for relay in available))
                 for protocol in sorted(PROTOCOLS)])
@@ -532,25 +812,31 @@ class Gateway:
             ("gateway_connect_duration_seconds", "Total CONNECT routing duration, including retries.",
              [(f'status="{code}"', hist) for code, hist in self.connect_duration.items()]),
             ("gateway_relay_connect_duration_seconds", "Winning relay connection duration.", [("", self.relay_duration)]),
+            ("gateway_connect_duration_by_mode_seconds", "CONNECT duration by listening mode.",
+             [(f'mode="{mode}",status="{code}"', hist) for mode, route in self.routes.items()
+              for code, hist in route.connect_duration.items()]),
         ):
             lines.extend((f"# HELP {name} {help_text}", f"# TYPE {name} histogram"))
             for label, histogram in histograms:
                 lines.extend(histogram.samples(name, label))
         return ("\n".join(lines) + "\n").encode("utf-8")
 
-    def admin(self, action, payload):
+    def admin(self, action, payload, mode="all"):
+        route = self.routes[mode]
         now = time.monotonic()
         if action == "proxies":
             proxies = [self.describe_relay(relay, ip) for relay, ip in self.live.items()
-                       if self.route_allowed(relay, ip)]
+                       if self.route_allowed(relay, ip, mode)]
             proxies.sort(key=lambda relay: (relay["latency_ms"] is None, relay["latency_ms"]))
             return 200, {"proxies": proxies, "count": len(proxies)}
         if action == "status":
+            current = route.current if route.current and self.matches_mode(route.current[1], mode) else None
             return 200, {
-                "current": self.describe_relay(*self.current) if self.current else None,
-                "sticky_seconds": max(0, math.ceil(self.expires - now)) if self.current else 0,
-                "rotate_from": self.forced_from,
-                "available": sum(self.route_allowed(relay, ip) for relay, ip in self.live.items()),
+                "mode": mode,
+                "current": self.describe_relay(*current) if current else None,
+                "sticky_seconds": max(0, math.ceil(route.expires - now)) if current else 0,
+                "rotate_from": route.forced_from,
+                "available": sum(self.route_allowed(relay, ip, mode) for relay, ip in self.live.items()),
                 "scan": self.cycle,
                 "phase": self.state,
                 "refresh_queued": self.refresh_requested.is_set(),
@@ -562,17 +848,17 @@ class Gateway:
             self.refresh_requested.set()
             return 202, {"refresh_queued": True}
         if action == "rotate":
-            if self.forced_from:
-                return 202, {"rotate_from": self.forced_from}
-            if not self.current:
+            if route.forced_from:
+                return 202, {"rotate_from": route.forced_from}
+            if not route.current:
                 return 409, {"error": "Aucun relais actif à remplacer"}
-            ip = self.current[1]
-            if not any(other_ip != ip and self.route_allowed(relay, other_ip)
+            ip = route.current[1]
+            if not any(other_ip != ip and self.route_allowed(relay, other_ip, mode)
                        for relay, other_ip in self.live.items()):
                 return 409, {"error": "Aucune autre IP de sortie disponible"}
-            self.forced_from = ip
-            self.expires = 0
-            self.routing_revision += 1
+            route.forced_from = ip
+            route.expires = 0
+            route.routing_revision += 1
             return 202, {"rotate_from": ip}
 
         relay = parse_admin_relay(payload.get("relay"))
@@ -587,20 +873,24 @@ class Gateway:
             if len(self.bans) >= MAX_BANS and relay not in self.bans:
                 return 409, {"error": "Limite de bannissements atteinte"}
             self.bans[relay] = now + seconds
-            if self.current and self.current[0] == relay:
-                self.current = None
-                self.expires = 0
-            self.routing_revision += 1
+            for state in self.routes.values():
+                if state.current and state.current[0] == relay:
+                    state.current = None
+                    state.expires = 0
+                state.routing_revision += 1
             return 200, {"relay": str(relay), "banned_seconds": seconds}
         if relay not in self.live or self.bans.get(relay, 0) > now:
             return 409, {"error": "Relais indisponible ou banni"}
         ip = self.live[relay]
-        if self.current != (relay, ip):
+        if not self.matches_mode(ip, mode):
+            return 409, {"error": "Type de relais incompatible avec ce port"}
+        if route.current != (relay, ip):
             self.selections += 1
-        self.current = (relay, ip)
-        self.expires = now + STICKY_TTL
-        self.forced_from = None
-        self.routing_revision += 1
+            route.selections += 1
+        route.current = (relay, ip)
+        route.expires = now + STICKY_TTL
+        route.forced_from = None
+        route.routing_revision += 1
         return 200, self.describe_relay(relay, ip)
 
     async def update_geoip(self):
@@ -678,18 +968,29 @@ class Gateway:
             else:
                 self.live.pop(relay, None)
                 self.latencies.pop(relay, None)
-            if self.current and self.current[0] == relay and self.current[1] != ip:
-                self.current = None
+            for route in self.routes.values():
+                if route.current and route.current[0] == relay and route.current[1] != ip:
+                    route.current = None
+                    route.expires = 0
+                    route.routing_revision += 1
 
         await asyncio.gather(*(check(relay) for relay in candidates))
         healthy = {relay: self.live[relay] for relay in candidates if relay in self.live}
         if len(healthy) > MAX_POOL_RELAYS:
-            current_relay = self.current[0] if self.current else None
-            kept = sorted(healthy, key=lambda relay: (relay != current_relay, self.latencies[relay]))
-            healthy = {relay: healthy[relay] for relay in kept[:MAX_POOL_RELAYS]}
+            current_relays = {route.current[0] for route in self.routes.values() if route.current}
+            ranked = sorted(healthy, key=lambda relay: (relay not in current_relays, self.latencies[relay]))
+            # Préserve une réserve pour chaque catégorie, sans gonfler le pool.
+            kept = dict.fromkeys(relay for relay in ranked if relay in current_relays)
+            for kind in ("residential", "cloud"):
+                eligible = [relay for relay in ranked if self.classifier.kind(healthy[relay]) == kind]
+                kept.update(dict.fromkeys(eligible[:MAX_POOL_RELAYS // 4]))
+            kept.update(dict.fromkeys(ranked))
+            healthy = {relay: healthy[relay] for relay in list(kept)[:MAX_POOL_RELAYS]}
         self.live = healthy
         self.latencies = {relay: duration for relay, duration in self.latencies.items() if relay in self.live}
-        self.last_used = {ip: self.last_used[ip] for ip in set(self.live.values()) if ip in self.last_used}
+        live_ips = set(self.live.values())
+        for route in self.routes.values():
+            route.last_used = {ip: timestamp for ip, timestamp in route.last_used.items() if ip in live_ips}
         summary = ", ".join(f"{count} {result}" for result, count in self.results.most_common())
         self.console.log(f"[POOL] {len(self.live)} relais, {len(set(self.live.values()))} IP FR"
                          f" | {summary or 'aucun candidat'}")
@@ -723,7 +1024,7 @@ class Gateway:
                 pass
             self.refresh_requested.clear()
 
-    async def first_tunnel(self, host, port, candidates, preferred, previous_ip):
+    async def first_tunnel(self, host, port, candidates, preferred, previous_ip, mode):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + CONNECT_BUDGET
         attempted = 0
@@ -752,7 +1053,7 @@ class Gateway:
                         await failed[index - 1].wait()
                 except TimeoutError:
                     pass
-            if not self.route_allowed(relay, ip):
+            if not self.route_allowed(relay, ip, mode):
                 failed[index].set()
                 return None
             attempted += 1
@@ -768,7 +1069,7 @@ class Gateway:
                 remember_failure(key)
                 failed[index].set()
                 return None
-            if not self.route_allowed(relay, ip):
+            if not self.route_allowed(relay, ip, mode):
                 writer.close()
                 failed[index].set()
                 return None
@@ -800,14 +1101,15 @@ class Gateway:
                     if tunnel and (not transferred or tunnel is not winner):
                         tunnel.writer.close()
 
-    async def connect(self, host, port):
+    async def connect(self, host, port, mode="all"):
+        route = self.routes[mode]
         started = time.monotonic()
         target = authority(host, port)
-        previous = self.current
-        previous_expiry = self.expires
-        revision = self.routing_revision
-        previous_ip = self.forced_from or (previous[1] if previous else None)
-        rotating = bool(self.forced_from or (previous and started >= previous_expiry))
+        previous = route.current
+        previous_expiry = route.expires
+        revision = route.routing_revision
+        previous_ip = route.forced_from or (previous[1] if previous else None)
+        rotating = bool(route.forced_from or (previous and started >= previous_expiry))
 
         def rank(candidate):
             relay, ip = candidate
@@ -815,41 +1117,44 @@ class Gateway:
             return (
                 cooling,
                 rotating and ip == previous_ip,
-                self.last_used.get(ip, 0) if rotating else 0,
+                route.last_used.get(ip, 0) if rotating else 0,
                 self.latencies.get(relay, math.inf),
             )
 
-        candidates = sorted(((relay, ip) for relay, ip in self.live.items() if self.route_allowed(relay, ip)),
+        candidates = sorted(((relay, ip) for relay, ip in self.live.items() if self.route_allowed(relay, ip, mode)),
                             key=rank)
         preferred = bool(previous and not rotating and previous in candidates and not rank(previous)[0])
         if preferred:
             candidates.remove(previous)
             candidates.insert(0, previous)
-        tunnel, tried = await self.first_tunnel(host, port, candidates[:MAX_ATTEMPTS], preferred, previous_ip)
+        tunnel, tried = await self.first_tunnel(host, port, candidates[:MAX_ATTEMPTS], preferred, previous_ip, mode)
         elapsed = (time.monotonic() - started) * 1000
-        if tunnel is not None and not self.route_allowed(tunnel.relay, tunnel.ip):
+        if tunnel is not None and not self.route_allowed(tunnel.relay, tunnel.ip, mode):
             tunnel.writer.close()
             tunnel = None
         if tunnel is None:
             self.connect_duration[502].observe(elapsed / 1000)
-            self.console.log(f"[CONNECT] {target} 502 | {elapsed:.0f} ms, {tried} relais essayés")
+            route.connect_duration[502].observe(elapsed / 1000)
+            self.console.log(f"[CONNECT] [{mode}] {target} 502 | {elapsed:.0f} ms, {tried} relais essayés")
             return None, None
 
         # Un autre client a pu sélectionner un relais pendant la connexion.
         now = time.monotonic()
-        self.last_used[tunnel.ip] = now
-        if self.routing_revision == revision and self.current == previous and self.expires == previous_expiry:
+        route.last_used[tunnel.ip] = now
+        if route.routing_revision == revision and route.current == previous and route.expires == previous_expiry:
             candidate = (tunnel.relay, tunnel.ip)
             if candidate != previous or rotating:
-                self.current = candidate
-                self.expires = now + STICKY_TTL
-                self.forced_from = None
+                route.current = candidate
+                route.expires = now + STICKY_TTL
+                route.forced_from = None
                 if candidate != previous:
                     self.selections += 1
-                    self.console.log(f"[SWITCH] {tunnel.ip} via {tunnel.relay}")
+                    route.selections += 1
+                    self.console.log(f"[SWITCH] [{mode}] {tunnel.ip} via {tunnel.relay}")
         self.connect_duration[200].observe(elapsed / 1000)
+        route.connect_duration[200].observe(elapsed / 1000)
         self.relay_duration.observe(tunnel.duration)
-        self.console.log(f"[CONNECT] {target} 200 via {tunnel.relay} ({tunnel.ip}) | "
+        self.console.log(f"[CONNECT] [{mode}] {target} 200 via {tunnel.relay} ({tunnel.ip}) | "
                          f"{elapsed:.0f} ms total, {tunnel.duration * 1000:.0f} ms relais, {tried} tenté(s)")
         return tunnel.reader, tunnel.writer
 
@@ -911,7 +1216,7 @@ def admin_local(peer, host_header):
                              host_header.lower()))
 
 
-async def handle_admin(reader, writer, gateway, method, path, request):
+async def handle_admin(reader, writer, gateway, method, path, request, mode="all"):
     headers = {}
     for line in request.split(b"\r\n")[1:-2]:
         name, separator, value = line.partition(b":")
@@ -973,14 +1278,14 @@ async def handle_admin(reader, writer, gateway, method, path, request):
 
     action = action.decode("ascii")
     try:
-        status, data = gateway.admin(action, payload)
+        status, data = gateway.admin(action, payload, mode)
     except ValueError as error:
         status, data = 400, {"error": str(error)}
     gateway.console.log(f"[ADMIN] {method.decode('ascii')} {action} {status}")
     await admin_reply(writer, status, data)
 
 
-async def handle_client(client_reader, client_writer, gateway):
+async def handle_client(client_reader, client_writer, gateway, mode="all"):
     if gateway.active_clients >= MAX_CLIENTS + METRICS_RESERVED_CLIENTS:
         gateway.rejected_clients += 1
         try:
@@ -1011,7 +1316,7 @@ async def handle_client(client_reader, client_writer, gateway):
                 await reply(client_writer, "503 Service Unavailable")
             return
         if parts[1].startswith(ADMIN_PREFIX):
-            await handle_admin(client_reader, client_writer, gateway, parts[0], parts[1], request)
+            await handle_admin(client_reader, client_writer, gateway, parts[0], parts[1], request, mode)
             return
         if parts[0] != b"CONNECT":
             await reply(client_writer, "405 Method Not Allowed")
@@ -1028,12 +1333,13 @@ async def handle_client(client_reader, client_writer, gateway):
                 await reply(client_writer, "400 Bad Request")
                 return
 
-        upstream_reader, upstream_writer = await gateway.connect(host, int(target[2]))
+        upstream_reader, upstream_writer = await gateway.connect(host, int(target[2]), mode)
         if upstream_writer is None:
             await reply(client_writer, "502 Bad Gateway")
             return
         await reply(client_writer, "200 Connection Established")
         gateway.active_tunnels += 1
+        gateway.routes[mode].active_tunnels += 1
         try:
             try:
                 async with asyncio.timeout(TUNNEL_IDLE_TIMEOUT) as idle:
@@ -1044,6 +1350,7 @@ async def handle_client(client_reader, client_writer, gateway):
                 pass
         finally:
             gateway.active_tunnels -= 1
+            gateway.routes[mode].active_tunnels -= 1
     except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
         pass
     finally:
@@ -1060,21 +1367,33 @@ async def main():
         raise SystemExit("GATEWAY_MAX_CLIENTS doit être un entier positif")
     if not math.isfinite(TUNNEL_IDLE_TIMEOUT) or TUNNEL_IDLE_TIMEOUT <= 0:
         raise SystemExit("GATEWAY_IDLE_TIMEOUT doit être une durée positive en secondes")
+    ports = [port for port in LISTEN_PORTS.values() if port]
+    if (not LISTEN_PORT or any(not 1 <= port <= 65535 for port in ports)
+            or len(set(ports)) != len(ports)):
+        raise SystemExit("Les ports d'écoute doivent être valides et distincts")
     gateway = Gateway()
-    server = await asyncio.start_server(
-        lambda reader, writer: handle_client(reader, writer, gateway),
-        LISTEN_HOST,
-        LISTEN_PORT,
-        limit=16 * 1024,
-    )
-    gateway.console.log(f"[GATEWAY] Proxy CONNECT sur {LISTEN_HOST}:{LISTEN_PORT}")
-    try:
-        async with server, asyncio.TaskGroup() as tasks:
-            tasks.create_task(gateway.refresh_loop())
-            tasks.create_task(gateway.status_loop())
-            await server.serve_forever()
-    finally:
-        gateway.console.finish()
+    async with AsyncExitStack() as stack:
+        servers = []
+        for mode, port in LISTEN_PORTS.items():
+            if not port:
+                continue
+            server = await asyncio.start_server(
+                lambda reader, writer, mode=mode: handle_client(reader, writer, gateway, mode),
+                LISTEN_HOST, port, limit=16 * 1024,
+            )
+            await stack.enter_async_context(server)
+            servers.append(server)
+            gateway.console.log(f"[GATEWAY] Proxy CONNECT {mode} sur {LISTEN_HOST}:{port}")
+        try:
+            async with asyncio.TaskGroup() as tasks:
+                tasks.create_task(gateway.refresh_loop())
+                tasks.create_task(gateway.status_loop())
+                if any(LISTEN_PORTS[mode] for mode in ("residential", "cloud")):
+                    tasks.create_task(gateway.classifier.run(gateway))
+                for server in servers:
+                    tasks.create_task(server.serve_forever())
+        finally:
+            gateway.console.finish()
 
 
 if __name__ == "__main__":

@@ -71,6 +71,8 @@ fi
 
 previous_host=$(config_value GATEWAY_HOST)
 previous_port=$(config_value GATEWAY_PORT)
+previous_residential=$(config_value GATEWAY_RESIDENTIAL_PORT)
+previous_cloud=$(config_value GATEWAY_CLOUD_PORT)
 token=$(config_value GATEWAY_ADMIN_TOKEN)
 default_host=${previous_host:-0.0.0.0}
 default_port=${previous_port:-8888}
@@ -78,6 +80,15 @@ prompt "Adresse d'écoute [$default_host] : "
 host=${answer:-$default_host}
 prompt "Port [$default_port] : "
 port=${answer:-$default_port}
+port=$(/usr/bin/python3 -c 'import sys; p=int(sys.argv[1]); assert 1024 <= p <= 65535, "Port invalide"; print(p)' "$port")
+default_residential=${previous_residential:-$((port - 1))}
+default_cloud=${previous_cloud:-$((port + 1))}
+[ "$default_residential" -ge 1024 ] || default_residential=0
+[ "$default_cloud" -le 65535 ] || default_cloud=0
+prompt "Port résidentiel [$default_residential] (0 pour désactiver) : "
+residential=${answer:-$default_residential}
+prompt "Port cloud [$default_cloud] (0 pour désactiver) : "
+cloud=${answer:-$default_cloud}
 if [ "$interactive" = yes ]; then
     if [ -n "$token" ]; then
         token_prompt='Jeton API (Entrée pour garder le jeton actuel, « random » pour le remplacer) : '
@@ -96,25 +107,32 @@ if [ -z "$token" ]; then
 fi
 
 # Valide aussi les valeurs reprises lors d'une réinstallation.
-bind=$(/usr/bin/python3 - "$host" "$port" <<'PY'
+bind=$(/usr/bin/python3 - "$host" "$port" "$residential" "$cloud" <<'PY'
 import ipaddress
 import re
 import sys
 
-host, port = sys.argv[1:]
+host, *ports = sys.argv[1:]
 try:
     if "%" in host:
         raise ValueError
     address = ipaddress.ip_address(host)
 except ValueError:
     raise SystemExit("Adresse d'écoute IPv4 ou IPv6 invalide.")
-if not re.fullmatch(r"[0-9]{1,5}", port) or not 1024 <= int(port) <= 65535:
-    raise SystemExit("Le port doit être compris entre 1024 et 65535.")
-print(f"{address} {int(port)}")
+if any(not re.fullmatch(r"[0-9]{1,5}", port) for port in ports):
+    raise SystemExit("Ports invalides.")
+numbers = [int(port) for port in ports]
+enabled = [port for port in numbers if port]
+if not numbers[0] or any(not 1024 <= port <= 65535 for port in enabled) or len(set(enabled)) != len(enabled):
+    raise SystemExit("Les ports actifs doivent être distincts, de 1024 à 65535.")
+print(address, *numbers)
 PY
 )
-host=${bind% *}
-port=${bind#* }
+set -- $bind
+host=$1
+port=$2
+residential=$3
+cloud=$4
 case "$token" in *[!A-Za-z0-9_-]*) fail "Le jeton accepte uniquement lettres, chiffres, _ et -." ;; esac
 [ "${#token}" -ge 16 ] && [ "${#token}" -le 128 ] || fail "Le jeton doit contenir 16 à 128 caractères."
 
@@ -142,28 +160,45 @@ else
     status() { systemctl is-active --quiet gateway.service; }
 fi
 
-probe_port=$port
-if status >/dev/null 2>&1 && [ "$previous_port" = "$port" ]; then
-    probe_port=0
+old_ports=
+if status >/dev/null 2>&1; then
+    old_ports="$previous_port $previous_residential $previous_cloud"
 fi
-/usr/bin/python3 - "$host" "$probe_port" <<'PY'
+/usr/bin/python3 - "$host" "$port" "$residential" "$cloud" "$old_ports" <<'PY'
 import socket
 import sys
 
-host, port = sys.argv[1:]
-with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
-    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    if probe.family == socket.AF_INET6:
-        probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
-    try:
-        probe.bind((host, int(port)))
-    except OSError as error:
-        raise SystemExit(f"Écoute impossible sur {host}, port {port} : {error}")
+host, *ports, old = sys.argv[1:]
+existing = set(old.split())
+for port in ports:
+    if port == "0":
+        continue
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if probe.family == socket.AF_INET6:
+            probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        try:
+            probe.bind((host, 0 if port in existing else int(port)))
+        except OSError as error:
+            raise SystemExit(f"Écoute impossible sur {host}, port {port} : {error}")
 PY
 
 umask 077
-printf 'GATEWAY_HOST=%s\nGATEWAY_PORT=%s\nGATEWAY_ADMIN_TOKEN=%s\n' "$host" "$port" "$token" > "$stage/gateway.env"
+printf 'GATEWAY_HOST=%s\nGATEWAY_PORT=%s\nGATEWAY_RESIDENTIAL_PORT=%s\nGATEWAY_CLOUD_PORT=%s\nGATEWAY_ADMIN_TOKEN=%s\nGATEWAY_CACHE_DIR=/var/lib/proxy-gateway-fr\n' "$host" "$port" "$residential" "$cloud" "$token" > "$stage/gateway.env"
+if [ -f "$config" ]; then
+    awk '!/^(GATEWAY_HOST|GATEWAY_PORT|GATEWAY_RESIDENTIAL_PORT|GATEWAY_CLOUD_PORT|GATEWAY_ADMIN_TOKEN|GATEWAY_CACHE_DIR)=/' "$config" >> "$stage/gateway.env"
+fi
 install -d -m 755 /opt/gateway
+install -d -m 700 -o gateway /var/lib/proxy-gateway-fr
+if [ ! -f /opt/gateway/classification.json ]; then
+    /usr/bin/python3 - "$stage/gateway.py" <<'PY' > "$stage/classification.json"
+import json
+import runpy
+import sys
+print(json.dumps(runpy.run_path(sys.argv[1])["DEFAULT_CLASSIFICATION"], indent=2, ensure_ascii=False))
+PY
+    install -m 644 "$stage/classification.json" /opt/gateway/classification.json
+fi
 # Déplace chaque fichier depuis le même système de fichiers que sa destination.
 install -m 644 "$stage/gateway.py" "$program.new"
 mv -f "$program.new" "$program"
@@ -191,27 +226,33 @@ case "$ID" in
 esac
 
 /usr/bin/python3 - "$config" <<'PY'
+import json
 import sys
 import time
 import urllib.request
 
 with open(sys.argv[1], encoding="utf-8") as file:
-    cfg = dict(line.rstrip("\n").split("=", 1) for line in file)
+    cfg = dict(line.rstrip("\n").split("=", 1) for line in file
+               if "=" in line and not line.lstrip().startswith("#"))
 host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(cfg["GATEWAY_HOST"], cfg["GATEWAY_HOST"])
 authority = f"[{host}]" if ":" in host else host
-url = f"http://{authority}:{cfg['GATEWAY_PORT']}/_gateway/status"
-request = urllib.request.Request(url, headers={"Authorization": "Bearer " + cfg["GATEWAY_ADMIN_TOKEN"]})
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-for _ in range(10):
-    try:
-        with opener.open(request, timeout=1) as response:
-            if response.status == 200:
-                break
-    except OSError:
+for mode, name in (("all", "GATEWAY_PORT"), ("residential", "GATEWAY_RESIDENTIAL_PORT"), ("cloud", "GATEWAY_CLOUD_PORT")):
+    if cfg[name] == "0":
+        continue
+    url = f"http://{authority}:{cfg[name]}/_gateway/status"
+    request = urllib.request.Request(url, headers={"Authorization": "Bearer " + cfg["GATEWAY_ADMIN_TOKEN"]})
+    for _ in range(10):
+        try:
+            with opener.open(request, timeout=1) as response:
+                if response.status == 200 and json.load(response)["mode"] == mode:
+                    break
+        except (OSError, ValueError, KeyError):
+            pass
         time.sleep(0.5)
-else:
-    raise SystemExit("Le service a été installé, mais l'API ne répond pas. Vérifie les logs du service gateway.")
+    else:
+        raise SystemExit(f"Le service a été installé, mais le port {cfg[name]} ne répond pas. Vérifie les logs du service gateway.")
 PY
 
-printf 'Gateway démarrée sur %s, port %s. Jeton API dans %s (root uniquement).\n' "$host" "$port" "$config"
+printf 'Gateway démarrée sur %s : tous %s, résidentiel %s, cloud %s. Jeton API dans %s.\n' "$host" "$port" "$residential" "$cloud" "$config"
 }
