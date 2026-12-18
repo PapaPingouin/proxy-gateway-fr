@@ -107,11 +107,11 @@ Une seule passerelle entretient un pool commun. Chaque port dispose de son propr
 |---|:---:|:---:|:---:|
 | `residential` | ✅ | ✅ | ❌ |
 | `cloud` | ❌ | ✅ | ✅ |
-| `unknown` | ❌ | ✅ | ❌ |
+| `unknown` | En repli | ✅ | En repli |
 
-Une IP provisoirement non classée reste utilisable sur le port `all`. Un port spécialisé renvoie `502` lorsqu’aucun relais du type demandé ne répond. La classification est indicative : un ASN ou un nom DNS ne prouve pas la nature exacte de l’abonnement.
+Les ports spécialisés essaient en priorité les relais du type demandé. Si aucun candidat n’est disponible pour la destination ou si les tentatives prioritaires échouent, ils essaient les relais `unknown` dans le même budget CONNECT. Dès qu’un relais du type demandé fonctionne, les nouvelles connexions reprennent sur ce type. Les bannissements et l’exclusion de l’IP lors d’une rotation s’appliquent aussi au repli. Le port renvoie `502` si aucun des deux groupes ne répond. La classification est indicative : un ASN ou un nom DNS ne prouve pas la nature exacte de l’abonnement.
 
-La classification s’effectue uniquement sur l’IP de sortie validée, en arrière-plan avec un seul worker. [RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info) fournit le préfixe et l’ASN ; AS Overview fournit le nom de l’opérateur. Les résultats ASN sont réutilisés par CIDR. Les ASN d’hébergement connus suffisent pour le mode cloud ; les ASN d’accès sont croisés avec des motifs reverse DNS (Orange/Sosh, Free, SFR/RED, Numericable, Bouygues/B&You). Des règles complémentaires ASN + PTR couvrent notamment [BT](https://ipinfo.io/86.189.131.10), [Virgin Media](https://ipinfo.io/ips/82.7.149.0/24), [Deutsche Telekom](https://ipinfo.io/ips/91.12.19.0/24) et [Telefónica](https://ipinfo.io/ips/81.33.80.0/24). La couverture résidentielle européenne reste partielle : un opérateur non reconnu reste `unknown` et accessible sur 8888. Pour un ASN inconnu des règles, un PTR cloud connu est aussi confirmé par résolution directe avant de classer l’IP.
+La classification s’effectue uniquement sur l’IP de sortie validée, en arrière-plan avec un seul worker. [RIPEstat Network Info](https://stat.ripe.net/docs/data-api/api-endpoints/network-info) fournit le préfixe et l’ASN ; AS Overview fournit le nom de l’opérateur. Les résultats ASN sont réutilisés par CIDR. Les ASN d’hébergement connus suffisent pour le mode cloud ; les ASN d’accès sont croisés avec des motifs reverse DNS (Orange/Sosh, Free, SFR/RED, Numericable, Bouygues/B&You). Des règles complémentaires ASN + PTR couvrent notamment [BT](https://ipinfo.io/86.189.131.10), [Virgin Media](https://ipinfo.io/ips/82.7.149.0/24), [Deutsche Telekom](https://ipinfo.io/ips/91.12.19.0/24) et [Telefónica](https://ipinfo.io/ips/81.33.80.0/24). La couverture résidentielle européenne reste partielle : un opérateur non reconnu reste `unknown`, utilisable sur 8888 et en repli sur les ports spécialisés. Pour un ASN inconnu des règles, un PTR cloud connu est aussi confirmé par résolution directe avant de classer l’IP.
 
 **Politique résidentielle (sans nouvelle dépendance) :**
 
@@ -145,7 +145,7 @@ Le premier scan peut prendre un moment. `502` signifie qu’aucun relais utilisa
 
 ### API d’administration
 
-Sur chacun des ports, sous `/_gateway`. Les commandes `proxies`, `status`, `rotate` et `use` concernent le mode du port interrogé. Les bannissements et les scans s’appliquent au pool commun. Les relais renvoyés incluent `country`, `type`, `classification_evidence`, `asn`, `operator` et `ptr`. `status` indique aussi le profil `region` et les codes `countries` autorisés. Exemple en root sur le serveur, avec les paramètres par défaut :
+Sur chacun des ports, sous `/_gateway`. Les commandes `proxies`, `status`, `rotate` et `use` concernent le mode du port interrogé. Les bannissements et les scans s’appliquent au pool commun. Les relais renvoyés incluent `country`, `type`, `classification_evidence`, `asn`, `operator` et `ptr`. Sur les ports spécialisés, `proxies` affiche les relais du type demandé s’il en existe, sinon les relais `unknown`. `status` indique aussi le profil `region`, les codes `countries` autorisés et le nombre de relais de repli (`fallback_available`). Exemple en root sur le serveur, avec les paramètres par défaut :
 
 ```sh
 . /etc/proxy-gateway-fr.env
@@ -191,7 +191,7 @@ scrape_configs:
 | `gateway_pool_relays_by_country_type` / `gateway_pool_exit_ips_by_country_type` | Relais et IP distinctes par pays et type |
 | `gateway_pool_classification_evidence_ips` | IP distinctes par pays et justification de leur classification |
 | `gateway_pool_relays_by_type` / `gateway_pool_exit_ips_by_type` | Relais et IP distinctes par `type` |
-| `gateway_pool_available_relays_by_mode` / `gateway_tunnels_active_by_mode` | Relais éligibles et tunnels par `mode` |
+| `gateway_pool_available_relays_by_mode` / `gateway_tunnels_active_by_mode` | Relais du groupe prioritaire disponible et tunnels par `mode` |
 | `gateway_connect_requests_by_mode_total` / `gateway_connect_duration_by_mode_seconds` | Résultats et latence par mode |
 | `gateway_classification_pending_ips` | IP validées sans classification en cache (en attente si le worker est actif) |
 | `gateway_classification_total` / `gateway_relay_selections_by_mode_total` | Classifications et sélections cumulées |

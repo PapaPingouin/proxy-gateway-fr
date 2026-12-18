@@ -1051,9 +1051,25 @@ class Gateway:
     def matches_mode(self, ip, mode):
         return mode == "all" or self.classifier.kind(ip) == mode
 
-    def route_allowed(self, relay, ip, mode="all"):
-        return (self.live.get(relay) == ip and self.bans.get(relay, 0) <= time.monotonic()
-                and self.matches_mode(ip, mode) and ip != self.routes[mode].forced_from)
+    def route_allowed(self, relay, ip, mode="all", *, fallback=False):
+        if (self.live.get(relay) != ip or self.bans.get(relay, 0) > time.monotonic()
+                or ip == self.routes[mode].forced_from):
+            return False
+        if fallback:
+            return mode != "all" and self.classifier.kind(ip) == "unknown"
+        return self.matches_mode(ip, mode)
+
+    def route_candidates(self, mode, *, exclude_ip=None):
+        preferred = []
+        fallback = []
+        for relay, ip in self.live.items():
+            if ip == exclude_ip:
+                continue
+            if self.route_allowed(relay, ip, mode):
+                preferred.append((relay, ip))
+            elif self.route_allowed(relay, ip, mode, fallback=True):
+                fallback.append((relay, ip))
+        return preferred, fallback
 
     def active_bans(self, now):
         self.bans = {relay: until for relay, until in self.bans.items() if until > now}
@@ -1149,9 +1165,13 @@ class Gateway:
         family("classification_total", "counter", "Completed exit IP classifications.",
                [(f'{{type="{kind}"}}', self.classifier.totals[kind])
                 for kind in ("residential", "cloud", "unknown")])
+        def available_for_mode(mode):
+            preferred, fallback = self.route_candidates(mode)
+            return len(preferred or fallback)
+
         for name, kind, help_text, value in (
-            ("pool_available_relays_by_mode", "gauge", "Eligible relays per listening mode.",
-             lambda mode, route: sum(self.route_allowed(relay, ip, mode) for relay, ip in self.live.items())),
+            ("pool_available_relays_by_mode", "gauge", "Eligible relays in the preferred or fallback tier per mode.",
+             lambda mode, route: available_for_mode(mode)),
             ("tunnels_active_by_mode", "gauge", "Active tunnels per listening mode.",
              lambda mode, route: route.active_tunnels),
             ("relay_selections_by_mode_total", "counter", "Relay selections per listening mode.",
@@ -1229,12 +1249,16 @@ class Gateway:
         route = self.routes[mode]
         now = time.monotonic()
         if action == "proxies":
-            proxies = [self.describe_relay(relay, ip) for relay, ip in self.live.items()
-                       if self.route_allowed(relay, ip, mode)]
+            preferred, fallback = self.route_candidates(mode)
+            proxies = [self.describe_relay(relay, ip) for relay, ip in (preferred or fallback)]
             proxies.sort(key=lambda relay: (relay["latency_ms"] is None, relay["latency_ms"]))
             return 200, {"proxies": proxies, "count": len(proxies), "region": REGION}
         if action == "status":
-            current = route.current if route.current and self.matches_mode(route.current[1], mode) else None
+            preferred, fallback = self.route_candidates(mode)
+            current = route.current
+            if current and not (self.matches_mode(current[1], mode)
+                                or self.classifier.kind(current[1]) == "unknown"):
+                current = None
             return 200, {
                 "mode": mode,
                 "region": REGION,
@@ -1242,7 +1266,8 @@ class Gateway:
                 "current": self.describe_relay(*current) if current else None,
                 "sticky_seconds": max(0, math.ceil(route.expires - now)) if current else 0,
                 "rotate_from": route.forced_from,
-                "available": sum(self.route_allowed(relay, ip, mode) for relay, ip in self.live.items()),
+                "available": len(preferred or fallback),
+                "fallback_available": len(fallback),
                 "scan": self.cycle,
                 "phase": self.state,
                 "refresh_queued": self.refresh_requested.is_set(),
@@ -1259,8 +1284,7 @@ class Gateway:
             if not route.current:
                 return 409, {"error": "Aucun relais actif à remplacer"}
             ip = route.current[1]
-            if not any(other_ip != ip and self.route_allowed(relay, other_ip, mode)
-                       for relay, other_ip in self.live.items()):
+            if not any(self.route_candidates(mode, exclude_ip=ip)):
                 return 409, {"error": "Aucune autre IP de sortie disponible"}
             route.forced_from = ip
             route.expires = 0
@@ -1289,7 +1313,9 @@ class Gateway:
             return 409, {"error": "Relais indisponible ou banni"}
         ip = self.live[relay]
         if not self.matches_mode(ip, mode):
-            return 409, {"error": "Type de relais incompatible avec ce port"}
+            preferred, fallback = self.route_candidates(mode)
+            if preferred or (relay, ip) not in fallback:
+                return 409, {"error": "Type de relais incompatible avec ce port"}
         if route.current != (relay, ip):
             self.selections += 1
             route.selections += 1
@@ -1569,9 +1595,11 @@ class Gateway:
                 pass
             self.refresh_requested.clear()
 
-    async def first_tunnel(self, host, port, candidates, preferred, previous_ip, mode):
+    async def first_tunnel(self, host, port, candidates, preferred, previous_ip, mode, *, deadline, fallback=False):
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + CONNECT_BUDGET
+        remaining = deadline - loop.time()
+        if not candidates or remaining <= 0:
+            return None, 0
         attempted = 0
         winner = None
         transferred = False
@@ -1592,13 +1620,13 @@ class Gateway:
                     delay += STICKY_HEAD_START - BACKUP_DELAY
                 elif ip == previous_ip and candidates[0][1] != previous_ip:
                     delay = max(delay, STICKY_HEAD_START)
-                delay *= min(1.0, CONNECT_BUDGET / 3.0)
+                delay *= min(1.0, remaining / 3.0)
                 try:
                     async with asyncio.timeout(delay):
                         await failed[index - 1].wait()
                 except TimeoutError:
                     pass
-            if not self.route_allowed(relay, ip, mode):
+            if not self.route_allowed(relay, ip, mode, fallback=fallback):
                 failed[index].set()
                 return None
             attempted += 1
@@ -1614,7 +1642,7 @@ class Gateway:
                 remember_failure(key)
                 failed[index].set()
                 return None
-            if not self.route_allowed(relay, ip, mode):
+            if not self.route_allowed(relay, ip, mode, fallback=fallback):
                 writer.close()
                 failed[index].set()
                 return None
@@ -1666,17 +1694,40 @@ class Gateway:
                 self.latencies.get(relay, math.inf),
             )
 
-        candidates = sorted(((relay, ip) for relay, ip in self.live.items() if self.route_allowed(relay, ip, mode)),
-                            key=rank)
-        preferred = bool(previous and not rotating and previous in candidates and not rank(previous)[0])
-        if preferred:
-            candidates.remove(previous)
-            candidates.insert(0, previous)
-        tunnel, tried = await self.first_tunnel(host, port, candidates[:MAX_ATTEMPTS], preferred, previous_ip, mode)
+        candidates, fallback_candidates = self.route_candidates(mode)
+        if fallback_candidates:
+            # Privilégie les relais sans échec récent pour cette destination.
+            ready = [candidate for candidate in candidates if not rank(candidate)[0]]
+            fallback_ready = [candidate for candidate in fallback_candidates if not rank(candidate)[0]]
+            if ready or fallback_ready:
+                candidates, fallback_candidates = ready, fallback_ready
+
+        deadline = asyncio.get_running_loop().time() + CONNECT_BUDGET
+
+        async def try_tier(tier, attempts, until, *, fallback=False):
+            tier.sort(key=rank)
+            sticky = bool(previous and not rotating and previous in tier and not rank(previous)[0])
+            if sticky:
+                tier.remove(previous)
+                tier.insert(0, previous)
+            tunnel, tried = await self.first_tunnel(
+                host, port, tier[:attempts], sticky, previous_ip, mode, deadline=until, fallback=fallback,
+            )
+            if tunnel is not None and not self.route_allowed(tunnel.relay, tunnel.ip, mode, fallback=fallback):
+                tunnel.writer.close()
+                tunnel = None
+            return tunnel, tried
+
+        # Garde du temps et un essai pour le repli dans le budget CONNECT existant.
+        preferred_deadline = deadline - CONNECT_BUDGET / 3 if fallback_candidates else deadline
+        preferred_attempts = MAX_ATTEMPTS - bool(fallback_candidates)
+        tunnel, tried = await try_tier(candidates, preferred_attempts, preferred_deadline)
+        used_fallback = False
+        if tunnel is None and fallback_candidates:
+            tunnel, fallback_tried = await try_tier(fallback_candidates, MAX_ATTEMPTS - tried, deadline, fallback=True)
+            tried += fallback_tried
+            used_fallback = tunnel is not None
         elapsed = (time.monotonic() - started) * 1000
-        if tunnel is not None and not self.route_allowed(tunnel.relay, tunnel.ip, mode):
-            tunnel.writer.close()
-            tunnel = None
         if tunnel is None:
             self.connect_duration[502].observe(elapsed / 1000)
             route.connect_duration[502].observe(elapsed / 1000)
@@ -1699,7 +1750,8 @@ class Gateway:
         self.connect_duration[200].observe(elapsed / 1000)
         route.connect_duration[200].observe(elapsed / 1000)
         self.relay_duration.observe(tunnel.duration)
-        self.console.log(f"[CONNECT] [{mode}] {target} 200 via {tunnel.relay} ({tunnel.ip}) | "
+        fallback_note = " [repli unknown]" if used_fallback else ""
+        self.console.log(f"[CONNECT] [{mode}] {target} 200 via {tunnel.relay} ({tunnel.ip}){fallback_note} | "
                          f"{elapsed:.0f} ms total, {tunnel.duration * 1000:.0f} ms relais, {tried} tenté(s)")
         return tunnel.reader, tunnel.writer
 
