@@ -25,7 +25,8 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from http import HTTPStatus
-from itertools import zip_longest
+from heapq import nsmallest
+from itertools import islice, zip_longest
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
@@ -65,7 +66,6 @@ CONNECT_TIMEOUT = 4
 MAX_CLIENTS = int(os.getenv("GATEWAY_MAX_CLIENTS", "256"))
 METRICS_RESERVED_CLIENTS = 4
 TUNNEL_IDLE_TIMEOUT = float(os.getenv("GATEWAY_IDLE_TIMEOUT", "300"))
-MAX_POOL_RELAYS = 512
 RELAY_CACHE_TTL = 86400
 CONNECT_BUDGET = float(os.getenv("GATEWAY_CONNECT_BUDGET", "3.0"))
 STICKY_HEAD_START = 0.75
@@ -79,7 +79,6 @@ SOCKS4_VARIANT_LIMIT = 4096
 SOCKS4_FIRST_TIMEOUT = 1.5
 CLIENT_TIMEOUT = 5
 MAX_ATTEMPTS = 4
-MAX_PER_SOURCE = 512
 PROBE_CONCURRENCY = 48
 SOURCE_CONCURRENCY = 3
 FAILED_PROBE_TTL = 600
@@ -87,6 +86,8 @@ FOREIGN_PROBE_TTL = 1800
 MAX_FAILED_PROBES = 16384
 MAX_NEW_PROBES_PER_SCAN = 768
 SOURCE_LIMIT = 8 * 1024 * 1024
+SOURCE_CHUNK_SIZE = 32 * 1024
+MAX_SOURCE_JSON_VALUE = 512 * 1024
 TRACE_HOST = "www.cloudflare.com"
 FALLBACK_TRACE_HOST = "api64.ipify.org"
 SOURCE_PROVIDERS = {
@@ -163,7 +164,7 @@ RELAY_TLS.check_hostname = False
 RELAY_TLS.verify_mode = ssl.CERT_NONE
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Relay:
     protocol: str
     host: str
@@ -312,12 +313,123 @@ def public_ip(value):
     return str(address)
 
 
-def source_entries(name, payload):
+class BoundedSource(io.RawIOBase):
+    def __init__(self, response):
+        super().__init__()
+        self.response = response
+        self.remaining = SOURCE_LIMIT
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        chunk = self.response.read(min(len(buffer), self.remaining + 1))
+        if len(chunk) > self.remaining:
+            raise ValueError("Liste trop volumineuse")
+        buffer[:len(chunk)] = chunk
+        self.remaining -= len(chunk)
+        return len(chunk)
+
+
+class SourceJSON:
+    """Décode une valeur à la fois, avec un tampon indépendant de la taille du flux."""
+
+    whitespace = re.compile(r"[ \t\r\n]*")
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.decoder = json.JSONDecoder()
+        self.buffer = ""
+        self.position = 0
+
+    def peek(self):
+        while True:
+            self.position = self.whitespace.match(self.buffer, self.position).end()
+            if self.position < len(self.buffer):
+                return self.buffer[self.position]
+            self.buffer = self.stream.read(SOURCE_CHUNK_SIZE)
+            self.position = 0
+            if not self.buffer:
+                return ""
+
+    def expect(self, token):
+        if self.peek() != token:
+            raise ValueError(f"Flux JSON invalide, caractère {token!r} attendu")
+        self.position += 1
+
+    def value(self, delimiters):
+        if not self.peek():
+            raise ValueError("Flux JSON tronqué")
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.buffer, self.position)
+            except json.JSONDecodeError:
+                pass  # Une valeur peut chevaucher deux blocs.
+            except RecursionError as error:
+                raise ValueError("Valeur JSON trop imbriquée") from error
+            else:
+                separator = self.whitespace.match(self.buffer, end).end()
+                if separator < len(self.buffer) and self.buffer[separator] in delimiters:
+                    if end - self.position > MAX_SOURCE_JSON_VALUE:
+                        raise ValueError("Valeur JSON trop volumineuse")
+                    self.position = end
+                    return value
+                # Au bord du bloc, un nombre peut encore avoir des chiffres
+                # ou un exposant. Attends son séparateur avant de le valider.
+            self.buffer = self.buffer[self.position:]
+            self.position = 0
+            if len(self.buffer) > MAX_SOURCE_JSON_VALUE:
+                raise ValueError("Valeur JSON invalide ou trop volumineuse")
+            chunk = self.stream.read(SOURCE_CHUNK_SIZE)
+            if not chunk:
+                raise ValueError("Flux JSON invalide ou tronqué")
+            self.buffer += chunk
+
+    def array(self):
+        self.expect("[")
+        if self.peek() != "]":
+            while True:
+                yield self.value(",]")
+                if self.peek() != ",":
+                    break
+                self.expect(",")
+        self.expect("]")
+
+    def rows(self, wrapped):
+        if wrapped and self.peek() == "{":
+            self.expect("{")
+            found = False
+            if self.peek() != "}":
+                while True:
+                    key = self.value(":")
+                    if not isinstance(key, str):
+                        raise ValueError("Clé JSON invalide")
+                    self.expect(":")
+                    if key == "proxies":
+                        if found:
+                            raise ValueError("Tableau proxies dupliqué")
+                        yield from self.array()
+                        found = True
+                    else:
+                        self.value(",}")
+                    if self.peek() != ",":
+                        break
+                    self.expect(",")
+            self.expect("}")
+            if not found:
+                raise ValueError("Tableau proxies manquant")
+        else:
+            yield from self.array()
+        if self.peek():
+            raise ValueError("Données après la fin du flux JSON")
+
+
+def source_entries(name, stream):
     if source_provider(name) in {"proxyscrape", "proxifly", "litport"}:
         name = name.split()[0]
     if name.startswith("HideIP "):
         protocol = name.split()[1]
-        for line in payload.splitlines():
+        for line in stream:
             endpoint, separator, country = line.strip().rpartition(":")
             if separator and country_code(country) in ALLOWED_COUNTRIES:
                 match = AUTHORITY.fullmatch(endpoint.encode("ascii", errors="replace"))
@@ -325,7 +437,7 @@ def source_entries(name, payload):
                     yield ("http" if protocol == "connect" else protocol,
                            match[1].decode().strip("[]"), match[2].decode())
     elif name in {"ProxyScrape", "Proxifly"}:
-        for line in payload.splitlines():
+        for line in stream:
             try:
                 endpoint = urlsplit(line.strip())
                 if endpoint.username is not None or endpoint.path or endpoint.query or endpoint.fragment:
@@ -334,14 +446,14 @@ def source_entries(name, payload):
             except ValueError:
                 continue
     elif name == "MrMarble":
-        rows = csv.DictReader(payload.splitlines())
+        rows = csv.DictReader(stream)
         if not {"scheme", "ip", "port", "country"}.issubset(rows.fieldnames or ()):
             raise ValueError("En-tête CSV inattendu")
         for row in rows:
             if country_code(row["country"]) in ALLOWED_COUNTRIES:
                 yield row["scheme"], row["ip"], row["port"]
     elif name == "HProxy48h":
-        rows = csv.DictReader(payload.splitlines())
+        rows = csv.DictReader(stream)
         if not {"ip", "port", "protocols", "country"}.issubset(rows.fieldnames or ()):
             raise ValueError("En-tête CSV HProxy inattendu")
         for row in rows:
@@ -351,12 +463,7 @@ def source_entries(name, payload):
                         yield "http", row["ip"], row["port"]
                     yield protocol, row["ip"], row["port"]
     else:
-        rows = json.loads(payload)
-        if name in {"Proxio", "ProxyFree"} and isinstance(rows, dict):
-            rows = rows.get("proxies")
-        if not isinstance(rows, list):
-            raise ValueError("Liste JSON attendue")
-        for row in rows:
+        for row in SourceJSON(stream).rows(wrapped=name in {"Proxio", "ProxyFree"}):
             if not isinstance(row, dict):
                 continue
             if name == "monosans":
@@ -403,31 +510,28 @@ def source_entries(name, payload):
 
 
 def fetch_source(name, url):
+    candidates = {}
     try:
-        with open_url(url) as response:
-            payload = response.read(SOURCE_LIMIT + 1)
+        with (open_url(url) as response,
+              io.TextIOWrapper(io.BufferedReader(BoundedSource(response)),
+                               encoding="utf-8-sig", newline="") as stream):
+            for protocol, host, port in source_entries(name, stream):
+                if not isinstance(protocol, str) or protocol not in PROTOCOLS:
+                    continue
+                if type(port) not in (int, str):
+                    continue
+                try:
+                    number = int(port)
+                    if not 1 <= number <= 65535:
+                        continue
+                    relay = Relay(protocol, public_ip(host), number)
+                except ValueError:
+                    continue
+                candidates[relay] = None
     except HTTPError as error:
         if source_provider(name) in {"litport", "proxyscrape", "proxifly"} and error.code == 404:
             return []
         raise
-    if len(payload) > SOURCE_LIMIT:
-        raise ValueError("Liste trop volumineuse")
-    candidates = {}
-    for protocol, host, port in source_entries(name, payload.decode("utf-8-sig")):
-        if not isinstance(protocol, str) or protocol not in PROTOCOLS:
-            continue
-        if type(port) not in (int, str):
-            continue
-        try:
-            number = int(port)
-            if not 1 <= number <= 65535:
-                continue
-            relay = Relay(protocol, public_ip(host), number)
-        except ValueError:
-            continue
-        candidates[relay] = None
-        if len(candidates) >= MAX_PER_SOURCE:
-            break
     return list(candidates)
 
 
@@ -451,8 +555,6 @@ def fetch_broad_source(url, protocol, ranges):
                 continue
             if ipaddress.ip_address(host) in ranges:
                 candidates[Relay(protocol, host, port)] = None
-                if len(candidates) >= MAX_PER_SOURCE:
-                    break
     return list(candidates)
 
 
@@ -1353,7 +1455,7 @@ class Gateway:
             with temporary.open("w", encoding="utf-8", newline="") as stream:
                 writer = csv.writer(stream)
                 writer.writerow(("relay", "country", "expires", "sources"))
-                for relay in sorted(self.live, key=priority)[:MAX_POOL_RELAYS]:
+                for relay in sorted(self.live, key=priority):
                     country = self.relay_countries.get(relay)
                     if country in ALLOWED_COUNTRIES:
                         writer.writerow((str(relay), country, expires, sources))
@@ -1368,9 +1470,7 @@ class Gateway:
         sources = ",".join(sorted(ENABLED_SOURCES))
         try:
             with (CACHE_DIR / "relay-cache.csv").open(encoding="utf-8", newline="") as stream:
-                for index, row in enumerate(csv.DictReader(stream)):
-                    if index >= MAX_POOL_RELAYS:
-                        break
+                for row in csv.DictReader(stream):
                     try:
                         if (row["country"] not in ALLOWED_COUNTRIES or row["sources"] != sources
                                 or not time.time() < float(row["expires"]) <= time.time() + RELAY_CACHE_TTL):
@@ -1387,13 +1487,10 @@ class Gateway:
             return set()
         self.console.log(f"[CACHE] Revalidation de {len(candidates)} anciens relais en parallèle des sources")
         restored = set()
-        slots = asyncio.Semaphore(PROBE_CONCURRENCY)
-
         async def check(relay):
-            async with slots:
-                ip, outcome, duration, country = await probe_relay(
-                    relay, self.tls_context, self.geoip, self.fallback_probe_totals
-                )
+            ip, outcome, duration, country = await probe_relay(
+                relay, self.tls_context, self.geoip, self.fallback_probe_totals
+            )
             self.record_probe(ip, outcome)
             if ip and country in ALLOWED_COUNTRIES:
                 self.live[relay] = ip
@@ -1401,9 +1498,18 @@ class Gateway:
                 self.observe_latency(relay, duration)
                 restored.add(relay)
 
-        await asyncio.gather(*(check(relay) for relay in candidates))
+        await self.probe_batch(candidates, check)
         self.console.log(f"[CACHE] {len(restored)}/{len(candidates)} relais remis en service")
         return restored
+
+    async def probe_batch(self, relays, check):
+        pending = iter(relays)
+
+        async def worker():
+            for relay in pending:
+                await check(relay)
+
+        await asyncio.gather(*(worker() for _ in range(min(PROBE_CONCURRENCY, len(relays)))))
 
     def record_probe(self, ip, outcome):
         self.probe_totals["ok" if ip else ("outside_fr" if REGION == "FR" else "outside_region")
@@ -1416,6 +1522,10 @@ class Gateway:
         self.sources_done = 0
         self.console.log(f"[SCAN {self.cycle}] Recherche sur {self.source_count} flux")
         download_slots = asyncio.Semaphore(SOURCE_CONCURRENCY)
+        shared_relays = {relay: relay for relay in self.live}
+        for _, batch in self.source_cache.values():
+            for relay in batch:
+                shared_relays.setdefault(relay, relay)
 
         async def download(name, fetch, *args):
             provider = source_provider(name)
@@ -1428,6 +1538,7 @@ class Gateway:
                     relays = await asyncio.to_thread(fetch, *args)
                 self.source_totals["ok"] += 1
                 self.source_totals_by_provider[provider, "ok"] += 1
+                relays = [shared_relays.setdefault(relay, relay) for relay in relays]
                 self.source_cache[name] = (time.monotonic() + interval, relays)
                 self.console.log(f"[SOURCE] {name} +{len(relays)} candidats")
                 return name, relays
@@ -1462,6 +1573,7 @@ class Gateway:
         restored, broad, *batches = await asyncio.gather(
             warmup(), download_broad(), *(download(name, fetch_source, name, url) for name, url in SOURCES)
         )
+        shared_relays.clear()
         known = set(self.live)
         feeds = [*batches, *broad]
         self.source_candidates = {}
@@ -1485,8 +1597,8 @@ class Gateway:
             self.probe_cursor = 0
         # Réserve une fraction des sondes aux adresses déjà reconnues résidentielles.
         # Le test HTTPS demeure obligatoire : l'adresse du relais n'est qu'un indice.
-        preferred = [relay for relay in new if self.classifier.kind(relay.host) == "residential"]
-        priority = preferred[:MAX_NEW_PROBES_PER_SCAN // 4]
+        preferred = (relay for relay in new if self.classifier.kind(relay.host) == "residential")
+        priority = list(islice(preferred, MAX_NEW_PROBES_PER_SCAN // 4))
         if REGION == "EU":
             french_hints = {relay for name, batch in feeds if name.endswith(" FR") for relay in batch}
 
@@ -1498,11 +1610,16 @@ class Gateway:
             # (sans empêcher les autres pays de bénéficier du reste du budget).
             reserved = max(0, MAX_NEW_PROBES_PER_SCAN // 2 - sum(map(french_candidate, priority)))
             already = set(priority)
-            priority.extend([relay for relay in new if relay not in already and french_candidate(relay)][:reserved])
-        prioritized = list(dict.fromkeys([*priority, *new]))
-        candidates = dict.fromkeys([*self.live, *prioritized[:MAX_NEW_PROBES_PER_SCAN]])
+            priority.extend(islice(
+                (relay for relay in new if relay not in already and french_candidate(relay)), reserved,
+            ))
+        prioritized = set(priority)
+        probes = [relay for relay in self.live if relay not in restored]
+        probes.extend(priority)
+        probes.extend(islice(
+            (relay for relay in new if relay not in prioritized), MAX_NEW_PROBES_PER_SCAN - len(priority),
+        ))
         self.state = "tests"
-        probes = [relay for relay in candidates if relay not in restored]
         self.total = len(probes)
         self.retested = 0
         self.retest_total = len(known - restored)
@@ -1510,13 +1627,10 @@ class Gateway:
         self.console.log(f"[SCAN {self.cycle}] {self.total} candidats uniques, {self.retest_total} à retester")
         self.console.log(f"[SCAN {self.cycle}] {self.scan_cooldown_skipped} en pause après échec, "
                          f"{self.scan_deferred} reportés")
-        slots = asyncio.Semaphore(PROBE_CONCURRENCY)
-
         async def check(relay):
-            async with slots:
-                ip, outcome, duration, country = await probe_relay(
-                    relay, self.tls_context, self.geoip, self.fallback_probe_totals
-                )
+            ip, outcome, duration, country = await probe_relay(
+                relay, self.tls_context, self.geoip, self.fallback_probe_totals
+            )
             self.results[outcome] += 1
             self.record_probe(ip, outcome)
             self.retested += relay in known
@@ -1540,24 +1654,7 @@ class Gateway:
                     route.expires = 0
                     route.routing_revision += 1
 
-        await asyncio.gather(*(check(relay) for relay in probes))
-        healthy = {relay: self.live[relay] for relay in candidates if relay in self.live}
-        if len(healthy) > MAX_POOL_RELAYS:
-            current_relays = {route.current[0] for route in self.routes.values() if route.current}
-            ranked = sorted(healthy, key=lambda relay: (relay not in current_relays, self.latencies[relay]))
-            # Préserve une réserve pour chaque catégorie, sans gonfler le pool.
-            kept = dict.fromkeys(relay for relay in ranked if relay in current_relays)
-            for kind in ("residential", "cloud"):
-                eligible = [relay for relay in ranked if self.classifier.kind(healthy[relay]) == kind]
-                kept.update(dict.fromkeys(eligible[:MAX_POOL_RELAYS // 4]))
-            if REGION == "EU":
-                french = [relay for relay in ranked if self.relay_countries.get(relay) == "FR"]
-                kept.update(dict.fromkeys(french[:MAX_POOL_RELAYS // 4]))
-            kept.update(dict.fromkeys(ranked))
-            healthy = {relay: healthy[relay] for relay in list(kept)[:MAX_POOL_RELAYS]}
-        self.live = healthy
-        self.relay_countries = {relay: country for relay, country in self.relay_countries.items() if relay in self.live}
-        self.latencies = {relay: duration for relay, duration in self.latencies.items() if relay in self.live}
+        await self.probe_batch(probes, check)
         self.save_relay_cache()
         live_ips = set(self.live.values())
         for route in self.routes.values():
@@ -1705,13 +1802,13 @@ class Gateway:
         deadline = asyncio.get_running_loop().time() + CONNECT_BUDGET
 
         async def try_tier(tier, attempts, until, *, fallback=False):
-            tier.sort(key=rank)
-            sticky = bool(previous and not rotating and previous in tier and not rank(previous)[0])
+            sticky = bool(attempts > 0 and previous and not rotating and previous in tier and not rank(previous)[0])
             if sticky:
-                tier.remove(previous)
-                tier.insert(0, previous)
+                selected = [previous, *nsmallest(attempts - 1, (item for item in tier if item != previous), key=rank)]
+            else:
+                selected = nsmallest(attempts, tier, key=rank)
             tunnel, tried = await self.first_tunnel(
-                host, port, tier[:attempts], sticky, previous_ip, mode, deadline=until, fallback=fallback,
+                host, port, selected, sticky, previous_ip, mode, deadline=until, fallback=fallback,
             )
             if tunnel is not None and not self.route_allowed(tunnel.relay, tunnel.ip, mode, fallback=fallback):
                 tunnel.writer.close()
