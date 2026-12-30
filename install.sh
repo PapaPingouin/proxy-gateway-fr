@@ -342,7 +342,9 @@ if [ "$reset_cache" = yes ]; then
     fi
     rm -f "$cache_dir/ip-cache.csv" "$cache_dir/ip-cache.tmp" \
           "$cache_dir/asn-cache.csv" "$cache_dir/asn-cache.tmp" \
-          "$cache_dir/relay-cache.csv" "$cache_dir/relay-cache.tmp"
+          "$cache_dir/relay-cache.csv" "$cache_dir/relay-cache.tmp" \
+          "$cache_dir/geoip-FR.bin" "$cache_dir"/geoip-FR-*.tmp \
+          "$cache_dir/geoip-EU.bin" "$cache_dir"/geoip-EU-*.tmp
     printf 'Caches effacés : nouveau scan complet.\n'
     changed=yes
 fi

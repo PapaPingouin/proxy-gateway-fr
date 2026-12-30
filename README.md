@@ -24,7 +24,7 @@ L’installateur demande l’adresse d’écoute et les trois ports (par défaut
 
 ### Réinstallation et caches
 
-À la réinstallation, l’installateur propose `Vider les caches (ASN, IP et relais connus) et repartir de zéro ? [o/N]`. Par défaut (Entrée), il conserve les caches et les réglages. Réponds `o` pour reconstruire le pool et la classification à partir de zéro. Le fichier `classification.json`, les sources, les ports et le jeton API sont conservés, sauf si tu modifies leurs choix.
+À la réinstallation, l’installateur propose `Vider les caches (ASN, IP et relais connus) et repartir de zéro ? [o/N]`. Par défaut (Entrée), il conserve les caches et les réglages. Réponds `o` pour reconstruire le pool, la classification et l’index GeoIP à partir de zéro. Le fichier `classification.json`, les sources, les ports et le jeton API sont conservés, sauf si tu modifies leurs choix.
 
 Sans terminal interactif, les caches sont conservés, sauf demande explicite :
 
@@ -89,7 +89,7 @@ Le cycle automatique démarre 10 minutes après la fin du scan précédent. Modi
 
 La passerelle lit les flux JSON, CSV et texte progressivement. Elle filtre les candidats par pays et déduplique chaque relais par protocole, adresse et port. Un même relais peut être attribué à plusieurs fournisseurs, avec un seul objet partagé en mémoire et une seule sonde par scan.
 
-Les flux restent limités à 8 Mio par réponse. Le nombre de relais retenus par source et la taille du pool validé suivent les résultats disponibles. Les scans lancent trois téléchargements au maximum en parallèle et utilisent jusqu’à 48 travailleurs de sondage. Chaque scan traite jusqu’à 768 nouveaux candidats, en plus des retests du pool. Les candidats en attente passent sur les cycles suivants. En EU, jusqu’à la moitié du budget de nouvelles sondes peut servir à des candidats français lorsqu’ils sont disponibles. Le test HTTPS vérifie le pays de sortie. Les relais en échec sont mis en pause 10 minutes, ou 30 minutes si leur sortie est explicitement hors région. L’API `refresh` respecte ces délais.
+Les flux restent limités à 8 Mio par réponse. Le nombre de relais retenus par source et la taille du pool validé suivent les résultats disponibles. Les scans lancent trois téléchargements au maximum en parallèle et utilisent jusqu’à 48 travailleurs de sondage. Au démarrage, 24 sondes au maximum s’exécutent en même temps. Le premier scan teste jusqu’à 192 nouveaux candidats si des relais sont restaurés. Les autres scans traitent jusqu’à 768 nouveaux candidats, en plus des retests du pool. Les candidats en attente passent sur les cycles suivants. En EU, jusqu’à la moitié du budget de nouvelles sondes peut servir à des candidats français lorsqu’ils sont disponibles. Le test HTTPS vérifie le pays de sortie. Les relais en échec sont mis en pause 10 minutes, ou 30 minutes si leur sortie est explicitement hors région. L’API `refresh` respecte ces délais.
 
 Les listes peuvent contenir les mêmes relais. Komutan234 agrège notamment ProxyScrape et TheSpeedX ; son apport exclusif peut donc être limité. Le flux HProxy 48h ajoute des candidats ayant fonctionné récemment, y compris des relais momentanément indisponibles. Il peut augmenter le nombre de sondes en échec ; les pauses après échec restent appliquées. Pour évaluer l’apport réel d’une source, compare `gateway_source_candidates`, `gateway_source_live_relays` et `gateway_source_unique_live_relays`. Ce dernier compte les relais opérationnels présents dans une seule des listes connues de la passerelle.
 
@@ -185,6 +185,7 @@ scrape_configs:
 | Métrique | Information |
 |---|---|
 | `gateway_process_cpu_seconds_total` | Temps CPU utilisateur + système du processus (compteur en secondes) |
+| `gateway_geoip_index_bytes` | Taille des plages IPv4 et IPv6 de l’index GeoIP en mémoire |
 | `gateway_process_resident_memory_bytes` | RAM résidente actuelle (RSS, octets) |
 | `gateway_process_peak_resident_memory_bytes` | Pic de RAM résidente depuis le démarrage (octets) |
 | `gateway_region_info` | Profil géographique actif |
@@ -218,4 +219,4 @@ scrape_configs:
 
 Les tests de reprise des relais au démarrage sont comptés dans `gateway_probes_total`, mais pas dans les indicateurs d’avancement du scan de nouvelles sources. Les compteurs sont conservés en mémoire depuis le démarrage et repartent à zéro au redémarrage. Des places de connexion sont réservées pour que le scrape reste possible lorsque la limite habituelle des clients est atteinte.
 
-La géolocalisation des listes mondiales utilise [DB-IP Lite](https://db-ip.com/db/download/ip-to-country-lite), sous licence CC BY 4.0. Chaque IP de sortie est ensuite vérifiée par une requête HTTPS.
+La géolocalisation des listes mondiales utilise [DB-IP Lite](https://db-ip.com/db/download/ip-to-country-lite), sous licence CC BY 4.0. La passerelle conserve un index binaire compact des plages régionales. Le cache disque `geoip-FR.bin` ou `geoip-EU.bin` est réutilisé pendant sept jours, y compris après un redémarrage. Chaque IP de sortie est ensuite vérifiée par une requête HTTPS.

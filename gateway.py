@@ -16,6 +16,7 @@ import socket
 import ssl
 import struct
 import sys
+import tempfile
 import time
 import urllib.request
 from urllib.error import HTTPError
@@ -80,11 +81,13 @@ SOCKS4_FIRST_TIMEOUT = 1.5
 CLIENT_TIMEOUT = 5
 MAX_ATTEMPTS = 4
 PROBE_CONCURRENCY = 48
+STARTUP_PROBE_CONCURRENCY = 24
 SOURCE_CONCURRENCY = 3
 FAILED_PROBE_TTL = 600
 FOREIGN_PROBE_TTL = 1800
 MAX_FAILED_PROBES = 16384
 MAX_NEW_PROBES_PER_SCAN = 768
+MAX_NEW_PROBES_AFTER_RESTORE = 192
 SOURCE_LIMIT = 8 * 1024 * 1024
 SOURCE_CHUNK_SIZE = 32 * 1024
 MAX_SOURCE_JSON_VALUE = 512 * 1024
@@ -251,39 +254,127 @@ def country_code(value):
 
 
 class RegionalRanges:
+    # Les adresses réseau sont en ordre big-endian, y compris les IPv6.
+    formats = {4: struct.Struct("!4s4s2s"), 6: struct.Struct("!16s16s2s")}
+
     def __init__(self, rows):
-        ranges = {4: [], 6: []}
+        buffers = {4: bytearray(), 6: bytearray()}
+        last = {4: b"", 6: b""}
+        ordered = {4: True, 6: True}
+        countries = {country: country.encode("ascii") for country in ALLOWED_COUNTRIES}
         for row in rows:
-            if len(row) != 3 or row[2] not in ALLOWED_COUNTRIES:
+            if len(row) != 3 or row[2] not in countries:
                 continue
-            start = ipaddress.ip_address(row[0])
-            end = ipaddress.ip_address(row[1])
-            if start.version != end.version or int(start) > int(end):
+            version = 6 if ":" in row[0] else 4
+            family = socket.AF_INET6 if version == 6 else socket.AF_INET
+            try:
+                start, end = socket.inet_pton(family, row[0]), socket.inet_pton(family, row[1])
+            except OSError as error:
+                raise ValueError("Plage d'adresses invalide") from error
+            if start > end:
                 raise ValueError("Plage d'adresses invalide")
-            ranges[start.version].append((int(start), int(end), row[2]))
+            record = start + end + countries[row[2]]
+            ordered[version] = ordered[version] and record >= last[version]
+            last[version] = record
+            buffers[version].extend(record)
+
         self.ranges = {}
-        for version, entries in ranges.items():
-            entries.sort()
-            merged = []
+        for version, layout in self.formats.items():
+            raw = buffers.pop(version)
+            entries = layout.iter_unpack(raw)
+            if not ordered[version]:
+                # Les CSV locaux peuvent présenter les plages dans un autre ordre.
+                entries = sorted(entries)
+            merged = bytearray()
+            previous = None
             for start, end, country in entries:
-                if merged and country == merged[-1][2] and start <= merged[-1][1] + 1:
-                    old_start, old_end, _ = merged[-1]
-                    merged[-1] = (old_start, max(old_end, end), country)
-                else:
-                    merged.append((start, end, country))
-            self.ranges[version] = tuple([entry[i] for entry in merged] for i in range(3))
-        self.count = sum(len(starts) for starts, _, _ in self.ranges.values())
+                if previous is not None:
+                    old_start, old_end, old_country = previous
+                    if country == old_country and int.from_bytes(start, "big") <= int.from_bytes(old_end, "big") + 1:
+                        previous = old_start, max(old_end, end), country
+                        continue
+                    merged.extend(layout.pack(*previous))
+                previous = start, end, country
+            if previous is not None:
+                merged.extend(layout.pack(*previous))
+            self.ranges[version] = merged
+        self.set_size()
+
+    def set_size(self):
+        self.size_bytes = sum(map(len, self.ranges.values()))
+        self.count = sum(len(self.ranges[v]) // layout.size for v, layout in self.formats.items())
         if not self.count:
             raise ValueError("Aucune plage de la région dans la base")
 
     def country(self, address):
-        starts, ends, countries = self.ranges[address.version]
-        value = int(address)
-        index = bisect_right(starts, value) - 1
-        return countries[index] if index >= 0 and value <= ends[index] else None
+        records = self.ranges[address.version]
+        layout = self.formats[address.version]
+        packed = address.packed
+        width = len(packed)
+        low, high = 0, len(records) // layout.size
+        while low < high:
+            middle = (low + high) // 2
+            offset = middle * layout.size
+            if records[offset:offset + width] <= packed:
+                low = middle + 1
+            else:
+                high = middle
+        if low:
+            _, end, country = layout.unpack_from(records, (low - 1) * layout.size)
+            if packed <= end:
+                return country.decode("ascii")
+        return None
 
     def __contains__(self, address):
         return self.country(address) is not None
+
+
+GEOIP_CACHE_TTL = 7 * 86400
+GEOIP_CACHE_MAX_BYTES = 64 * 1024 * 1024
+GEOIP_CACHE_VERSION = "PGEO1"
+
+
+def read_geoip_cache(path):
+    with path.open("rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        fresh_until = metadata.st_mtime + GEOIP_CACHE_TTL
+        if fresh_until <= time.time() or metadata.st_size > GEOIP_CACHE_MAX_BYTES:
+            raise ValueError("Cache GeoIP expiré ou trop volumineux")
+        version, profile, release, size_v4 = stream.readline(128).decode("ascii").split()
+        if (version != GEOIP_CACHE_VERSION or profile != ",".join(ALLOWED_COUNTRIES)
+                or re.fullmatch(r"[0-9]{4}-[0-9]{2}", release) is None):
+            raise ValueError("Cache GeoIP incompatible")
+        size_v4 = int(size_v4)
+        size_v6 = metadata.st_size - stream.tell() - size_v4
+        if (size_v4 < 0 or size_v6 < 0 or size_v4 % RegionalRanges.formats[4].size
+                or size_v6 % RegionalRanges.formats[6].size):
+            raise ValueError("Taille du cache GeoIP invalide")
+        index = RegionalRanges.__new__(RegionalRanges)
+        index.ranges = {4: stream.read(size_v4), 6: stream.read(size_v6)}
+    if len(index.ranges[4]) != size_v4 or len(index.ranges[6]) != size_v6:
+        raise ValueError("Cache GeoIP tronqué")
+    index.set_size()
+    index.cache_fresh_until = fresh_until
+    return index, release
+
+
+def write_geoip_cache(path, index, release):
+    if index.size_bytes >= GEOIP_CACHE_MAX_BYTES:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.stem + "-",
+                                         suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            profile = ",".join(ALLOWED_COUNTRIES)
+            stream.write(f"{GEOIP_CACHE_VERSION} {profile} {release} {len(index.ranges[4])}\n".encode("ascii"))
+            stream.write(index.ranges[4])
+            stream.write(index.ranges[6])
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def load_geoip():
@@ -291,6 +382,12 @@ def load_geoip():
         opener = gzip.open if GEOIP_CSV.endswith(".gz") else open
         with opener(GEOIP_CSV, "rt", encoding="utf-8-sig", newline="") as stream:
             return RegionalRanges(csv.reader(stream)), None
+
+    path = CACHE_DIR / f"geoip-{REGION}.bin"
+    try:
+        return read_geoip_cache(path)
+    except (OSError, ValueError):
+        pass
 
     # IP Geolocation by DB-IP, https://db-ip.com, CC BY 4.0.
     month = date.today().replace(day=1)
@@ -300,7 +397,12 @@ def load_geoip():
         try:
             with open_url(url) as response, gzip.GzipFile(fileobj=response) as compressed:
                 with io.TextIOWrapper(compressed, encoding="utf-8", newline="") as stream:
-                    return RegionalRanges(csv.reader(stream)), release
+                    index = RegionalRanges(csv.reader(stream))
+            try:
+                write_geoip_cache(path, index, release)
+            except OSError:
+                pass  # L’index en mémoire est utilisable avec un cache en lecture seule.
+            return index, release
         except (OSError, EOFError, ValueError, csv.Error) as error:
             last_error = error
     raise last_error
@@ -768,7 +870,9 @@ async def probe_endpoint(relay, tls_context, host, path, timeout, geoip=None):
         return None, "réponse invalide", None, writer is not None, None
     finally:
         if writer is not None:
-            writer.close()
+            # La sonde a fini de lire la réponse. Libère les tampons TLS même
+            # si le relais ne termine pas le dialogue de fermeture.
+            writer.transport.abort()
 
 
 async def probe_relay(relay, tls_context, geoip=None, fallback_counts=None):
@@ -1199,6 +1303,8 @@ class Gateway:
 
         available = {relay: ip for relay, ip in self.live.items() if self.route_allowed(relay, ip)}
         gauge("uptime_seconds", "Time since process start.", time.monotonic() - self.started_at)
+        gauge("geoip_index_bytes", "Payload bytes of the in-memory GeoIP range index.",
+              self.geoip.size_bytes if self.geoip is not None else 0)
         gauge("process_cpu_seconds_total", "Total user and system CPU seconds consumed by the gateway process.",
               time.process_time(), "counter")
         # Linux (Alpine/Debian) : mémoire réellement résidente, non virtuelle.
@@ -1431,15 +1537,22 @@ class Gateway:
         if time.monotonic() < self.geoip_due:
             return
         self.console.log("[GEOIP] Lecture de la base régionale")
+        started = time.monotonic()
         try:
             self.geoip, release = await asyncio.to_thread(load_geoip)
         except (OSError, EOFError, ValueError, csv.Error) as error:
             self.geoip_due = time.monotonic() + 900
             self.console.log(f"[GEOIP] Échec {error}")
         else:
-            self.geoip_due = time.monotonic() + (86400 if release is None else 7 * 86400)
+            cache_until = getattr(self.geoip, "cache_fresh_until", None)
+            delay = 86400 if release is None else GEOIP_CACHE_TTL
+            if cache_until is not None:
+                delay = max(1, cache_until - time.time())
+            self.geoip_due = time.monotonic() + delay
             dataset = "CSV local" if release is None else f"DB-IP Lite {release} (db-ip.com)"
-            self.console.log(f"[GEOIP] {dataset}, {self.geoip.count} plages {REGION}")
+            origin = ", depuis le cache disque" if cache_until is not None else ""
+            self.console.log(f"[GEOIP] {dataset}{origin}, {self.geoip.count} plages {REGION}, "
+                             f"{self.geoip.size_bytes / 1048576:.1f} Mio en {time.monotonic() - started:.2f} s")
 
     def save_relay_cache(self):
         # Petit instantané de candidats à retester, jamais un pool de confiance.
@@ -1509,7 +1622,10 @@ class Gateway:
             for relay in pending:
                 await check(relay)
 
-        await asyncio.gather(*(worker() for _ in range(min(PROBE_CONCURRENCY, len(relays)))))
+        concurrency = PROBE_CONCURRENCY
+        if self.cycle <= 1:
+            concurrency = min(concurrency, STARTUP_PROBE_CONCURRENCY)
+        await asyncio.gather(*(worker() for _ in range(min(concurrency, len(relays)))))
 
     def record_probe(self, ip, outcome):
         self.probe_totals["ok" if ip else ("outside_fr" if REGION == "FR" else "outside_region")
@@ -1588,17 +1704,20 @@ class Gateway:
                                          if until > now)
         new = [relay for relay in candidates if relay not in known and relay not in self.failed_probes]
         self.scan_cooldown_skipped = sum(relay not in known and relay in self.failed_probes for relay in candidates)
-        self.scan_deferred = max(0, len(new) - MAX_NEW_PROBES_PER_SCAN)
+        new_budget = MAX_NEW_PROBES_PER_SCAN
+        if restored:
+            new_budget = min(new_budget, MAX_NEW_PROBES_AFTER_RESTORE)
+        self.scan_deferred = max(0, len(new) - new_budget)
         if self.scan_deferred:
             offset = self.probe_cursor % len(new)
             new = new[offset:] + new[:offset]
-            self.probe_cursor = offset + MAX_NEW_PROBES_PER_SCAN
+            self.probe_cursor = offset + new_budget
         else:
             self.probe_cursor = 0
         # Réserve une fraction des sondes aux adresses déjà reconnues résidentielles.
         # Le test HTTPS demeure obligatoire : l'adresse du relais n'est qu'un indice.
         preferred = (relay for relay in new if self.classifier.kind(relay.host) == "residential")
-        priority = list(islice(preferred, MAX_NEW_PROBES_PER_SCAN // 4))
+        priority = list(islice(preferred, new_budget // 4))
         if REGION == "EU":
             french_hints = {relay for name, batch in feeds if name.endswith(" FR") for relay in batch}
 
@@ -1608,7 +1727,7 @@ class Gateway:
 
             # Jusqu'à la moitié des nouvelles sondes pour des candidats FR
             # (sans empêcher les autres pays de bénéficier du reste du budget).
-            reserved = max(0, MAX_NEW_PROBES_PER_SCAN // 2 - sum(map(french_candidate, priority)))
+            reserved = max(0, new_budget // 2 - sum(map(french_candidate, priority)))
             already = set(priority)
             priority.extend(islice(
                 (relay for relay in new if relay not in already and french_candidate(relay)), reserved,
@@ -1617,7 +1736,7 @@ class Gateway:
         probes = [relay for relay in self.live if relay not in restored]
         probes.extend(priority)
         probes.extend(islice(
-            (relay for relay in new if relay not in prioritized), MAX_NEW_PROBES_PER_SCAN - len(priority),
+            (relay for relay in new if relay not in prioritized), new_budget - len(priority),
         ))
         self.state = "tests"
         self.total = len(probes)
