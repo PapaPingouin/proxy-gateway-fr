@@ -65,6 +65,9 @@ CHECK_INTERVAL = int(os.getenv("GATEWAY_CHECK_INTERVAL", "600"))
 STATUS_INTERVAL = 10
 CONNECT_TIMEOUT = 4
 MAX_CLIENTS = int(os.getenv("GATEWAY_MAX_CLIENTS", "256"))
+SOCKET_BUFFER_KIB = int(os.getenv("GATEWAY_SOCKET_BUFFER_KIB", "64"))
+STREAM_WRITE_HIGH = 32 * 1024
+STREAM_WRITE_LOW = 8 * 1024
 METRICS_RESERVED_CLIENTS = 4
 TUNNEL_IDLE_TIMEOUT = float(os.getenv("GATEWAY_IDLE_TIMEOUT", "300"))
 RELAY_CACHE_TTL = 86400
@@ -688,6 +691,35 @@ class ProxyConnectRefused(OSError):
 socks4_variants = OrderedDict()
 
 
+def configure_tcp_buffers(connection):
+    if SOCKET_BUFFER_KIB:
+        size = SOCKET_BUFFER_KIB * 1024
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, size)
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)
+
+
+async def open_relay_connection(relay, *, tls=False):
+    # Les adresses de relais sont numériques (IPv4 ou IPv6).
+    family = socket.AF_INET6 if ":" in relay.host else socket.AF_INET
+    connection = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        # Fixe le tampon avant le handshake TCP, donc avant le window scaling.
+        configure_tcp_buffers(connection)
+        connection.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(connection, (relay.host, relay.port))
+        if tls:
+            reader, writer = await asyncio.open_connection(
+                sock=connection, ssl=RELAY_TLS, server_hostname=relay.host, ssl_shutdown_timeout=2,
+            )
+        else:
+            reader, writer = await asyncio.open_connection(sock=connection)
+    except BaseException:
+        connection.close()
+        raise
+    writer.transport.set_write_buffer_limits(high=STREAM_WRITE_HIGH, low=STREAM_WRITE_LOW)
+    return reader, writer
+
+
 async def socks4_tunnel(relay, host, port):
     async def attempt(use_socks4a):
         writer = None
@@ -706,7 +738,7 @@ async def socks4_tunnel(relay, host, port):
                     raise OSError("Aucune IPv4 pour la destination SOCKS4")
                 address = ipaddress.IPv4Address(results[0][4][0]).packed
                 suffix = b""
-            reader, writer = await asyncio.open_connection(relay.host, relay.port)
+            reader, writer = await open_relay_connection(relay)
             writer.write(b"\x04\x01" + struct.pack("!H", port) + address + b"\x00" + suffix)
             await writer.drain()
             if (await reader.readexactly(8))[:2] != b"\x00\x5a":
@@ -715,7 +747,7 @@ async def socks4_tunnel(relay, host, port):
             return reader, writer
         finally:
             if writer is not None and not connected:
-                writer.close()
+                writer.transport.abort()
 
     try:
         literal = ipaddress.IPv4Address(host)
@@ -752,12 +784,7 @@ async def open_tunnel_via_proxy(relay, host, port):
     connected = False
     try:
         async with asyncio.timeout(CONNECT_TIMEOUT):
-            if relay.protocol == "https":
-                reader, writer = await asyncio.open_connection(
-                    relay.host, relay.port, ssl=RELAY_TLS, ssl_shutdown_timeout=2
-                )
-            else:
-                reader, writer = await asyncio.open_connection(relay.host, relay.port)
+            reader, writer = await open_relay_connection(relay, tls=relay.protocol == "https")
             if relay.protocol in {"http", "https"}:
                 target = authority(host, port)
                 writer.write(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode("ascii"))
@@ -792,7 +819,7 @@ async def open_tunnel_via_proxy(relay, host, port):
         return reader, writer
     finally:
         if writer is not None and not connected:
-            writer.close()
+            writer.transport.abort()
 
 
 async def probe_body(reader, headers):
@@ -1323,6 +1350,8 @@ class Gateway:
             pass
         gauge("clients_active", "Open client connections including this scrape.", self.active_clients)
         gauge("client_limit", "Configured regular client connection limit.", MAX_CLIENTS)
+        gauge("tcp_socket_buffer_requested_bytes", "Requested SO_RCVBUF and SO_SNDBUF per socket; zero uses system defaults.",
+              SOCKET_BUFFER_KIB * 1024)
         gauge("clients_rejected_total", "Connections rejected by the client limit.",
               self.rejected_clients, "counter")
         gauge("tunnels_active", "Established HTTPS CONNECT tunnels.", self.active_tunnels)
@@ -1859,7 +1888,7 @@ class Gateway:
                 failed[index].set()
                 return None
             if not self.route_allowed(relay, ip, mode, fallback=fallback):
-                writer.close()
+                writer.transport.abort()
                 failed[index].set()
                 return None
             self.recent_failures.pop(key, None)
@@ -1888,7 +1917,7 @@ class Gateway:
                 if job.done() and not job.cancelled() and job.exception() is None:
                     tunnel = job.result()
                     if tunnel and (not transferred or tunnel is not winner):
-                        tunnel.writer.close()
+                        tunnel.writer.transport.abort()
 
     async def connect(self, host, port, mode="all"):
         route = self.routes[mode]
@@ -1930,7 +1959,7 @@ class Gateway:
                 host, port, selected, sticky, previous_ip, mode, deadline=until, fallback=fallback,
             )
             if tunnel is not None and not self.route_allowed(tunnel.relay, tunnel.ip, mode, fallback=fallback):
-                tunnel.writer.close()
+                tunnel.writer.transport.abort()
                 tunnel = None
             return tunnel, tried
 
@@ -2112,6 +2141,7 @@ async def handle_client(client_reader, client_writer, gateway, mode="all"):
     reserved = gateway.active_clients >= MAX_CLIENTS
     gateway.active_clients += 1
     upstream_writer = None
+    tunnel_completed = False
     try:
         async with asyncio.timeout(CLIENT_TIMEOUT):
             request = await client_reader.readuntil(b"\r\n\r\n")
@@ -2151,6 +2181,7 @@ async def handle_client(client_reader, client_writer, gateway, mode="all"):
             await reply(client_writer, "502 Bad Gateway")
             return
         await reply(client_writer, "200 Connection Established")
+        client_writer.transport.set_write_buffer_limits(high=STREAM_WRITE_HIGH, low=STREAM_WRITE_LOW)
         gateway.active_tunnels += 1
         gateway.routes[mode].active_tunnels += 1
         try:
@@ -2159,6 +2190,7 @@ async def handle_client(client_reader, client_writer, gateway, mode="all"):
                     async with asyncio.TaskGroup() as pipes:
                         pipes.create_task(pipe(client_reader, upstream_writer, idle, gateway.traffic_bytes, "upload"))
                         pipes.create_task(pipe(upstream_reader, client_writer, idle, gateway.traffic_bytes, "download"))
+                tunnel_completed = True
             except* OSError:
                 pass
         finally:
@@ -2167,9 +2199,16 @@ async def handle_client(client_reader, client_writer, gateway, mode="all"):
     except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
         pass
     finally:
-        if upstream_writer is not None:
+        if upstream_writer is None:
+            client_writer.close()
+        elif tunnel_completed:
             upstream_writer.close()
-        client_writer.close()
+            client_writer.close()
+        else:
+            # Sur timeout, erreur ou annulation, une fermeture gracieuse peut
+            # laisser les files en RAM en attendant un client qui ne lit plus.
+            upstream_writer.transport.abort()
+            client_writer.transport.abort()
         gateway.active_clients -= 1
 
 
@@ -2180,6 +2219,8 @@ async def main():
         raise SystemExit("GATEWAY_CONNECT_BUDGET doit être une durée positive en secondes")
     if MAX_CLIENTS < 1:
         raise SystemExit("GATEWAY_MAX_CLIENTS doit être un entier positif")
+    if SOCKET_BUFFER_KIB != 0 and not 16 <= SOCKET_BUFFER_KIB <= 1024:
+        raise SystemExit("GATEWAY_SOCKET_BUFFER_KIB doit valoir 0 ou être compris entre 16 et 1024")
     if not math.isfinite(TUNNEL_IDLE_TIMEOUT) or TUNNEL_IDLE_TIMEOUT <= 0:
         raise SystemExit("GATEWAY_IDLE_TIMEOUT doit être une durée positive en secondes")
     ports = [port for port in LISTEN_PORTS.values() if port]
@@ -2194,9 +2235,11 @@ async def main():
                 continue
             server = await asyncio.start_server(
                 lambda reader, writer, mode=mode: handle_client(reader, writer, gateway, mode),
-                LISTEN_HOST, port, limit=16 * 1024,
+                LISTEN_HOST, port, limit=16 * 1024, start_serving=False,
             )
             await stack.enter_async_context(server)
+            for listener in server.sockets:
+                configure_tcp_buffers(listener)
             servers.append(server)
             gateway.console.log(f"[GATEWAY] Proxy CONNECT {mode} sur {LISTEN_HOST}:{port}")
         try:

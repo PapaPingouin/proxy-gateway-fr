@@ -133,6 +133,8 @@ L’API indique `classification_evidence` : `asn_ptr` (règle d’accès ASN + P
 
 Les caches de classification sont chargés en mémoire, complétés par ajout en fin de fichier puis compactés chaque jour et au démarrage. La dernière entrée valide prévaut. Durée de vie : 7 jours, ou 1 heure pour `unknown`. Chaque cache est limité à 5 000 entrées, avec un maximum de 900 requêtes RIPEstat par jour de fonctionnement du processus. Aucun accès réseau ni disque n’est requis sur le chemin normal du routage pour la classification.
 
+La gateway demande par défaut un tampon TCP de 64 Kio par direction sur ses sockets client et relais. Cette valeur se règle avec `GATEWAY_SOCKET_BUFFER_KIB` (de 16 à 1024, ou `0` pour les réglages système), dans `/etc/proxy-gateway-fr.env` puis en redémarrant. Un petit tampon peut réduire le débit sur les liens à forte latence. Les connexions abandonnées sont fermées immédiatement pour libérer leurs files réseau.
+
 Les trois ports sont configurables dans `/etc/proxy-gateway-fr.env` (`GATEWAY_PORT`, `GATEWAY_RESIDENTIAL_PORT`, `GATEWAY_CLOUD_PORT`). La valeur `0` désactive un port spécialisé. Si les deux ports spécialisés sont désactivés, le worker de classification est arrêté. En lancement manuel, les deux ports secondaires valent par défaut le port principal moins/plus un ; les CSV sont dans `.gateway-cache/` à côté du script (`GATEWAY_CACHE_DIR` permet de modifier le répertoire).
 
 ## Utilisation
@@ -186,6 +188,7 @@ scrape_configs:
 |---|---|
 | `gateway_process_cpu_seconds_total` | Temps CPU utilisateur + système du processus (compteur en secondes) |
 | `gateway_geoip_index_bytes` | Taille des plages IPv4 et IPv6 de l’index GeoIP en mémoire |
+| `gateway_tcp_socket_buffer_requested_bytes` | Taille demandée par direction des tampons TCP par socket (0 = réglages système) |
 | `gateway_process_resident_memory_bytes` | RAM résidente actuelle (RSS, octets) |
 | `gateway_process_peak_resident_memory_bytes` | Pic de RAM résidente depuis le démarrage (octets) |
 | `gateway_region_info` | Profil géographique actif |
